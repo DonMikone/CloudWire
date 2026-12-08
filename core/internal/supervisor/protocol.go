@@ -137,7 +137,7 @@ type Command struct {
 
 // Msg is one stdout line of a worker.
 type Msg struct {
-	Type       string          `json:"type"` // ready | mounted | progress | stats | pong | renames | result
+	Type       string          `json:"type"` // ready | mounted | progress | stats | pong | renames | phase | result
 	MountPoint string          `json:"mountPoint,omitempty"`
 	Bytes      int64           `json:"bytes,omitempty"`
 	TotalBytes int64           `json:"totalBytes,omitempty"`
@@ -153,7 +153,18 @@ type Msg struct {
 	Files []string `json:"files,omitempty"`
 	// Renames are the renames applied before a bisync run (type "renames").
 	Renames []Rename `json:"renames,omitempty"`
+	// Phase is the run phase a bisync job entered (type "phase").
+	Phase string `json:"phase,omitempty"`
 }
+
+// Run phases of a bisync run, in order (offline.progress "phase").
+const (
+	PhaseStarting     = "starting"     // worker spawn until its first phase
+	PhaseRenames      = "renames"      // identity.Detect + Apply
+	PhaseListing      = "listing"      // bisync lists and compares both sides
+	PhaseTransferring = "transferring" // bisync applies changes or resync copies
+	PhaseFinishing    = "finishing"    // identity.Capture after a successful sync
+)
 
 // LogLine is one rclone JSON log line from a worker's stderr.
 type LogLine struct {

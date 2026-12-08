@@ -25,3 +25,9 @@ The cloud version of a file that changed locally and by a Cloud Change since the
 
 **Offline-Sync** (code: `offline` packages, `supervisor`):
 The background engine around the Offline Items: scheduling, triggers, bisync runs, retry backoff (docs/adr/0012).
+
+**Change Run** (code: `queued.maintenance == false`, `itemRT.dueChange`):
+A run caused by a change or a user request; runs before every Maintenance Run (docs/adr/0015).
+
+**Maintenance Run** (code: `queued.maintenance`, `itemRT.dueMaintenance`):
+A run caused only by Core start, wake, the safety schedule or the periodic check of a cloud without ETags or change notifications; stopped for a waiting Change Run at most twice in a row (docs/adr/0015).

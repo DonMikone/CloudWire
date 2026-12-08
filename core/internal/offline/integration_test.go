@@ -149,6 +149,14 @@ func classified(label string) map[string]string {
 	return out
 }
 
+// sawTransferStart reports whether the last sync logged the line that ends
+// bisync's listing phase.
+func sawTransferStart() bool {
+	logMu.Lock()
+	defer logMu.Unlock()
+	return slices.ContainsFunc(logLines, transferStarted)
+}
+
 func TestBisyncInitialResyncAndConflict(t *testing.T) {
 	pr := newPair(t, "folder")
 	base := time.Now().Add(-time.Hour).Truncate(time.Second)
@@ -168,6 +176,9 @@ func TestBisyncInitialResyncAndConflict(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(pr.cloud, ".DS_Store")); err == nil {
 		t.Fatal("excluded .DS_Store uploaded")
+	}
+	if !sawTransferStart() {
+		t.Fatal("resync's transfer start not recognised in the log")
 	}
 	if got := classified("Konflikt"); got["b.txt"] != "transferred" || got["a.txt"] != "transferred" {
 		t.Fatalf("log classification of initial copies: %v", got)
@@ -196,6 +207,9 @@ func TestBisyncInitialResyncAndConflict(t *testing.T) {
 		if got := read(t, filepath.Join(d, conflict)); got != "cloud edit!!" {
 			t.Fatalf("conflict copy holds %q, want the cloud version", got)
 		}
+	}
+	if !sawTransferStart() {
+		t.Fatal("bisync's transfer start not recognised in the log")
 	}
 	got := classified("Konflikt")
 	found := false

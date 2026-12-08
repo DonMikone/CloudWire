@@ -42,6 +42,12 @@ A condition that suspends Offline Item syncing; Studio Mode pauses while chosen 
 **Quiet Period** (UI: Ruhephase):
 The time without local changes an Offline Item waits before syncing.
 
+**Change Run** (UI: Änderungslauf):
+A sync of an Offline Item because something changed or the user asked for it: local changes, a Cloud Change, a changed Selection, a retry of such a run, or Sync Now. _Avoid_: Priority sync.
+
+**Maintenance Run** (UI: Wartungslauf):
+A sync of an Offline Item that only checks: at Core start, after wake, on the hourly safety schedule, or on the periodic check of a cloud without change notifications. Gives way to Change Runs. _Avoid_: Background sync.
+
 **Conflict Copy** (UI: Konfliktkopie):
 The cloud version saved beside a file that changed locally and, by someone other than this Offline Item, in the cloud since the last sync.
 

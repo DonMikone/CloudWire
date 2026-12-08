@@ -101,6 +101,8 @@ type queued struct {
 	migration   *MigrationRequest
 	ignorePause bool
 	force       bool
+	// maintenance marks a Maintenance Run: it gives way to Change Runs (docs/adr/0015).
+	maintenance bool
 }
 
 func (q queued) key() string {
@@ -129,6 +131,11 @@ type running struct {
 	// bisync rolled back files it could not transfer: the run is reported
 	// as failed (error state, retry backoff) with this text
 	transferFailed string
+	// phase is the run phase the bisync run is in since phaseAt; phaseMs
+	// sums the milliseconds spent in each phase left (stored with the run).
+	phase   string
+	phaseAt time.Time
+	phaseMs map[string]int64
 }
 
 type itemRT struct {
@@ -149,11 +156,55 @@ type itemRT struct {
 	remote         *remoteWatch
 	lastNotifiedEr bool
 	// fullListing makes the next run list the cloud completely and renew
-	// bisync's listing cache: at Core start and on every safety run.
+	// bisync's listing cache: for a new item and once the last complete
+	// listing is older than FullListingInterval.
 	fullListing bool
+	// lastFullListing is when a run last listed the cloud completely.
+	lastFullListing time.Time
 	// rootRename is a cloud root rename the next run applies first: the
 	// Storage Location of an item created before 0.3.0 was renamed.
 	rootRename *sv.RootRename
+	// maintenance: every trigger set since the item last joined the queue
+	// was a Maintenance Run trigger (docs/adr/0015).
+	maintenance bool
+	// retryMaintenance is the class of the run whose retry is pending
+	// (retryAt); set only by scheduleRetry.
+	retryMaintenance bool
+	// preempted counts the Maintenance Runs stopped for Change Runs since the
+	// item's last successful run.
+	preempted int
+	// lastDuration is how long the last successful run took (0 = unknown).
+	lastDuration time.Duration
+}
+
+// FullListingInterval is how long a Nextcloud item may reuse its listing
+// cache before a run lists the cloud completely again (docs/adr/0015).
+const FullListingInterval = 6 * time.Hour
+
+// maxPreemptions is how often a Maintenance Run may be stopped for Change
+// Runs before it runs uninterrupted (docs/adr/0015).
+const maxPreemptions = 2
+
+// dueChange makes the item due at t for a Change Run.
+func (rt *itemRT) dueChange(t time.Time) {
+	rt.due = minTime(rt.due, t)
+	rt.maintenance = false
+}
+
+// dueMaintenance makes the item due at t for a Maintenance Run unless a
+// Change Run is already due.
+func (rt *itemRT) dueMaintenance(t time.Time) {
+	if rt.due.IsZero() {
+		rt.maintenance = true
+	}
+	rt.due = minTime(rt.due, t)
+}
+
+// scheduleRetry makes the item retry at t a run of the given class. A pending
+// retry of a Change Run stays a Change Run.
+func (rt *itemRT) scheduleRetry(t time.Time, maintenance bool) {
+	rt.retryMaintenance = maintenance && (rt.retryAt.IsZero() || rt.retryMaintenance)
+	rt.retryAt = t
 }
 
 // backoff returns the retry delay after consecutive failed runs:
@@ -180,6 +231,8 @@ type Progress struct {
 	TotalBytes int64    `json:"totalBytes"`
 	Transfers  int64    `json:"transfers"`
 	ETA        *float64 `json:"eta"`
+	// Phase is the run phase (sv.Phase*): what the run does before bytes move.
+	Phase string `json:"phase"`
 }
 
 // Engine runs the Offline Items.
@@ -257,25 +310,15 @@ func (e *Engine) settleTime() time.Duration {
 }
 
 // Start loads the items, starts watchers and the scheduler loop. Every item
-// gets a sync at start (catch up with changes made while the Core was off).
+// gets a Maintenance Run at start (catch up with changes made while the Core
+// was off).
 func (e *Engine) Start() error {
 	items, err := e.st.OfflineItems()
 	if err != nil {
 		return err
 	}
-	now := e.Now()
 	e.mu.Lock()
-	for _, it := range items {
-		rt := e.itemRT(it.ID)
-		if it.State != StateNeedsConfirmation {
-			rt.due = now
-		}
-		if it.State == StateSyncing {
-			it.State = StatePending
-			_ = e.st.UpdateOfflineItem(it)
-		}
-		e.scheduleChecks(it, rt, now)
-	}
+	e.startItemsLocked(items, e.Now())
 	e.mu.Unlock()
 	if e.Watch {
 		for _, it := range items {
@@ -287,6 +330,37 @@ func (e *Engine) Start() error {
 	e.mu.Unlock()
 	go e.loop()
 	return nil
+}
+
+// startItemsLocked prepares the items at Core start: each is due for a
+// Maintenance Run, knows how long its last successful run took and lists the
+// cloud completely only if its last complete listing is older than
+// FullListingInterval (docs/adr/0015).
+func (e *Engine) startItemsLocked(items []store.OfflineItem, now time.Time) {
+	durations, err := e.st.LastRunDurations()
+	if err != nil {
+		slog.Error("offline: last run durations", "err", err)
+	}
+	listings, err := e.st.OfflineFullListings()
+	if err != nil {
+		slog.Error("offline: full listings", "err", err)
+	}
+	for _, it := range items {
+		rt := e.itemRT(it.ID)
+		rt.lastDuration = time.Duration(durations[it.ID]) * time.Millisecond
+		if ms, ok := listings[it.ID]; ok {
+			rt.lastFullListing = time.UnixMilli(ms)
+			rt.fullListing = now.Sub(rt.lastFullListing) >= FullListingInterval
+		}
+		if it.State != StateNeedsConfirmation {
+			rt.dueMaintenance(now)
+		}
+		if it.State == StateSyncing {
+			it.State = StatePending
+			_ = e.st.UpdateOfflineItem(it)
+		}
+		e.scheduleChecks(it, rt, now)
+	}
 }
 
 func (e *Engine) itemRT(id string) *itemRT {
@@ -321,9 +395,10 @@ func (e *Engine) remoteInterval(it store.OfflineItem, st store.Settings) int {
 
 // listingCacheLocked picks bisync's listingCache mode for the next run of an
 // item. Only Nextcloud reports the folder ETags the cache relies on. The cloud
-// is listed completely at Core start, on every safety run, after a failed
-// run and when a Mass-Delete Guard stop was confirmed; every other run reuses
-// unchanged folders.
+// is listed completely once the last complete listing is older than
+// FullListingInterval (checked at Core start and on safety runs), after a
+// failed run and when a Mass-Delete Guard stop was confirmed; every other run
+// reuses unchanged folders (docs/adr/0015).
 func (e *Engine) listingCacheLocked(it store.OfflineItem, force bool) string {
 	rt := e.rt[it.ID]
 	if rt == nil || rt.remote == nil || rt.remote.kind != remoteETag {
@@ -393,10 +468,12 @@ func (e *Engine) step(now time.Time) time.Time {
 		if rt.busy {
 			continue
 		}
-		// Periodic triggers.
+		// Periodic triggers: Maintenance Runs (docs/adr/0015).
 		if !rt.nextSafety.IsZero() && !rt.nextSafety.After(now) {
-			rt.due = minTime(rt.due, now)
-			rt.fullListing = true
+			rt.dueMaintenance(now)
+			if now.Sub(rt.lastFullListing) >= FullListingInterval {
+				rt.fullListing = true
+			}
 			rt.nextSafety = now.Add(time.Duration(st.SafetyFullSyncMinutes) * time.Minute)
 		}
 		if iv := e.remoteInterval(it, st); iv > 0 && !rt.nextRemote.IsZero() && !rt.nextRemote.After(now) {
@@ -404,12 +481,16 @@ func (e *Engine) step(now time.Time) time.Time {
 			if rt.remote != nil && rt.remote.kind == remoteETag {
 				go e.checkETag(it)
 			} else {
-				rt.due = minTime(rt.due, now)
+				rt.dueMaintenance(now)
 			}
 		}
 		if !rt.retryAt.IsZero() && !rt.retryAt.After(now) {
 			rt.retryAt = time.Time{}
-			rt.due = minTime(rt.due, now)
+			if rt.retryMaintenance {
+				rt.dueMaintenance(now)
+			} else {
+				rt.dueChange(now)
+			}
 		}
 		earliest(rt.nextSafety)
 		if e.remoteInterval(it, st) > 0 {
@@ -425,10 +506,19 @@ func (e *Engine) step(now time.Time) time.Time {
 			if ready.After(now) {
 				earliest(ready)
 			} else if it.State != StateNeedsConfirmation && !e.isQueuedOrRunning("i:"+it.ID) {
-				rt.due = time.Time{}
-				e.queue = append(e.queue, queued{itemID: it.ID})
+				e.queue = append(e.queue, queued{itemID: it.ID, maintenance: rt.maintenance})
+				rt.due, rt.maintenance = time.Time{}, false
 			} else if it.State == StateNeedsConfirmation {
-				rt.due = time.Time{}
+				rt.due, rt.maintenance = time.Time{}, false
+			} else if !rt.maintenance {
+				// A Change Run became due while the item waits for a
+				// Maintenance Run: it waits as a Change Run. due stays set
+				// for one more run afterwards.
+				for i := range e.queue {
+					if e.queue[i].key() == "i:"+it.ID {
+						e.queue[i].maintenance = false
+					}
+				}
 			}
 		}
 	}
@@ -452,40 +542,49 @@ func (e *Engine) step(now time.Time) time.Time {
 				e.stopCurrentLocked(reason)
 			}
 		}
+		// A waiting Change Run stops a Maintenance Run (docs/adr/0015).
+		if !e.cur.stopping && e.preemptibleLocked(e.cur) && e.changeWaitingLocked() {
+			e.itemRT(e.cur.q.itemID).preempted++
+			e.requeueCurrentLocked(StatePending, "", stopGrace)
+		}
 		earliest(e.nextPause)
 		return next
 	}
-	// Start the next job (FIFO, one at a time), except while the Mac goes to
-	// sleep or the Core stops for an update.
+	// Start the next job (one at a time, Change Runs first), except while the
+	// Mac goes to sleep or the Core stops for an update.
 	if e.restartHeld || now.Before(e.asleepUntil) {
 		earliest(e.asleepUntil)
 		return next
 	}
 	for len(e.queue) > 0 {
-		q := e.queue[0]
+		i := e.nextLocked(false)
+		if !e.queue[i].ignorePause {
+			if reason, paused := e.pausedLocked(now); paused {
+				if i = e.nextLocked(true); i < 0 {
+					e.markQueuedPausedLocked(reason)
+					earliest(now.Add(30 * time.Second))
+					return next
+				}
+			}
+		}
+		q := e.queue[i]
 		if q.migration == nil {
 			it, err := e.st.OfflineItem(q.itemID)
 			if err != nil {
-				e.queue = e.queue[1:]
+				e.queue = slices.Delete(e.queue, i, i+1)
 				continue
 			}
 			e.followRootLocked(&it)
 			if reason := e.blockedReason(it); reason != "" {
-				e.queue = e.queue[1:]
+				e.queue = slices.Delete(e.queue, i, i+1)
 				e.setStateLocked(it, StatePaused, reason)
-				e.itemRT(it.ID).retryAt = now.Add(60 * time.Second)
+				rt := e.itemRT(it.ID)
+				rt.scheduleRetry(now.Add(60*time.Second), q.maintenance)
 				earliest(now.Add(60 * time.Second))
 				continue
 			}
 		}
-		if !q.ignorePause {
-			if reason, paused := e.pausedLocked(now); paused {
-				e.markQueuedPausedLocked(reason)
-				earliest(now.Add(30 * time.Second))
-				return next
-			}
-		}
-		e.queue = e.queue[1:]
+		e.queue = slices.Delete(e.queue, i, i+1)
 		if err := e.startLocked(q, now); err != nil {
 			slog.Error("offline: start job", "err", err)
 			continue
@@ -502,6 +601,63 @@ func minTime(a, b time.Time) time.Time {
 		return b
 	}
 	return a
+}
+
+// nextLocked returns the index of the queue entry to start next, -1 if none:
+// the first Change Run in queue order, else the Maintenance Run whose item's
+// last successful run was shortest (unknown duration first, ties in queue
+// order). onlyIgnorePause limits the choice to entries that bypass Pause Rules.
+func (e *Engine) nextLocked(onlyIgnorePause bool) int {
+	best := -1
+	var bestDur time.Duration
+	for i, q := range e.queue {
+		if onlyIgnorePause && !q.ignorePause {
+			continue
+		}
+		if !q.maintenance {
+			return i
+		}
+		var d time.Duration
+		if rt := e.rt[q.itemID]; rt != nil {
+			d = rt.lastDuration
+		}
+		if best < 0 || d < bestDur {
+			best, bestDur = i, d
+		}
+	}
+	return best
+}
+
+// preemptibleLocked reports whether a waiting Change Run may stop run: a
+// Maintenance Run not yet stopped maxPreemptions times, of an item without a
+// Change Run due (that one would follow the stopped run at once, ahead of the
+// Change Run it was stopped for).
+func (e *Engine) preemptibleLocked(r *running) bool {
+	if r.q.migration != nil || !r.q.maintenance {
+		return false
+	}
+	rt := e.itemRT(r.q.itemID)
+	return rt.preempted < maxPreemptions && (rt.due.IsZero() || rt.maintenance)
+}
+
+// changeWaitingLocked reports whether a Change Run of another item (or a
+// migration) waits in the queue and could start.
+func (e *Engine) changeWaitingLocked() bool {
+	for _, q := range e.queue {
+		if q.maintenance {
+			continue
+		}
+		if q.migration != nil {
+			return true
+		}
+		if e.cur != nil && q.itemID == e.cur.q.itemID {
+			continue // a run of the same item: it follows the current one
+		}
+		if it, err := e.st.OfflineItem(q.itemID); err == nil && e.blockedReason(it) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) isQueuedOrRunning(key string) bool {
@@ -778,7 +934,8 @@ func (e *Engine) startLocked(q queued, now time.Time) error {
 		runID, _ := e.st.StartRun(it.ID, "bisync")
 		r.runID = runID
 		r.resyncGen = rt.resyncGen
-		rt.progress = &Progress{ID: it.ID}
+		rt.progress = &Progress{ID: it.ID, Phase: sv.PhaseStarting}
+		r.phase, r.phaseAt, r.phaseMs = sv.PhaseStarting, now, map[string]int64{}
 		rt.duringRun = map[string]bool{}
 		// A remote change after this point must still be noticed, so the run
 		// is recorded against the ETag seen before it started.
@@ -818,6 +975,10 @@ func (e *Engine) onMsg(r *running, m sv.Msg) {
 		e.onRenames(r, m.Renames)
 		return
 	}
+	if m.Type == "phase" {
+		e.advancePhase(r, m.Phase)
+		return
+	}
 	if m.Type != "progress" {
 		return
 	}
@@ -827,11 +988,51 @@ func (e *Engine) onMsg(r *running, m sv.Msg) {
 		}
 		return
 	}
-	p := &Progress{ID: r.q.itemID, Bytes: m.Bytes, TotalBytes: m.TotalBytes, Transfers: m.Transfers, ETA: m.ETA}
 	e.mu.Lock()
+	p := &Progress{ID: r.q.itemID, Bytes: m.Bytes, TotalBytes: m.TotalBytes, Transfers: m.Transfers, ETA: m.ETA, Phase: r.phase}
 	e.itemRT(r.q.itemID).progress = p
 	e.mu.Unlock()
 	e.pub.Publish("offline.progress", p)
+}
+
+// runPhases are the bisync run phases in order.
+var runPhases = []string{sv.PhaseStarting, sv.PhaseRenames, sv.PhaseListing, sv.PhaseTransferring, sv.PhaseFinishing}
+
+// advancePhase moves a bisync run to phase if that lies after its current
+// one (stdout messages and stderr log lines are not ordered with each other),
+// adds the elapsed time to the phase left, and publishes the progress.
+func (e *Engine) advancePhase(r *running, phase string) {
+	to := slices.Index(runPhases, phase)
+	if r.q.migration != nil || to < 0 {
+		return
+	}
+	e.mu.Lock()
+	if r.phaseMs == nil || to <= slices.Index(runPhases, r.phase) {
+		e.mu.Unlock()
+		return
+	}
+	now := e.Now()
+	r.phaseMs[r.phase] += now.Sub(r.phaseAt).Milliseconds()
+	r.phase, r.phaseAt = phase, now
+	var p *Progress
+	if rt := e.rt[r.q.itemID]; e.cur == r && rt != nil && rt.progress != nil {
+		c := *rt.progress
+		c.Phase = phase
+		p = &c
+		rt.progress = p
+	}
+	e.mu.Unlock()
+	if p != nil {
+		e.pub.Publish("offline.progress", p)
+	}
+}
+
+// transferStarted reports bisync's log line that ends its listing: "Applying
+// changes" (operations.go) or, in a resync, "Copying Path2 files to Path1"
+// (resync.go).
+func transferStarted(l sv.LogLine) bool {
+	m := strings.TrimSpace(l.Msg)
+	return m == "Applying changes" || m == "Copying Path2 files to Path1"
 }
 
 // ClassifyLog maps an rclone log line to a sync file action ("" = none).
@@ -881,6 +1082,9 @@ func (e *Engine) onLog(r *running, l sv.LogLine, label string) {
 		}
 		e.log.Error("sync", subject, msg.New("rclone.error", "detail", l.Msg), map[string]string{"object": l.Object})
 	default:
+		if r.q.migration == nil && transferStarted(l) {
+			e.advancePhase(r, sv.PhaseTransferring)
+		}
 		if strings.Contains(l.Msg, bisync.LeftForLaterRun) {
 			e.mu.Lock()
 			r.leftForLater = true
@@ -974,9 +1178,16 @@ func (e *Engine) finishLocked(r *running, out sv.Msg) {
 		Bytes int64 `json:"bytes"`
 	}
 	_ = json.Unmarshal(out.Stats, &stats)
+	var phases *store.RunPhases
+	if r.q.migration == nil && r.phaseMs != nil {
+		r.phaseMs[r.phase] += e.Now().Sub(r.phaseAt).Milliseconds()
+		phases = &store.RunPhases{Start: r.phaseMs[sv.PhaseStarting], Renames: r.phaseMs[sv.PhaseRenames],
+			Listing: r.phaseMs[sv.PhaseListing], Transfer: r.phaseMs[sv.PhaseTransferring], Finish: r.phaseMs[sv.PhaseFinishing]}
+		r.phaseMs = nil // late phase messages change nothing
+	}
 	if r.runID != 0 {
 		if err := e.st.FinishRun(store.SyncRun{ID: r.runID, Status: status, Transferred: counts["transferred"],
-			Deleted: counts["deleted"], Conflicts: counts["conflict"], Bytes: stats.Bytes, Error: out.Error}, files); err != nil {
+			Deleted: counts["deleted"], Conflicts: counts["conflict"], Bytes: stats.Bytes, Error: out.Error, Phases: phases}, files); err != nil {
 			slog.Error("offline: finish run", "err", err)
 		}
 	}
@@ -1012,8 +1223,14 @@ func (e *Engine) finishLocked(r *running, out sv.Msg) {
 		rt.pendingPaths = map[string]bool{}
 		rt.retryAt = time.Time{}
 		rt.retryCount = 0
+		rt.preempted = 0
+		rt.lastDuration = now.Sub(r.started)
 		if r.listingCache == ListingCacheRefresh {
 			rt.fullListing = false
+			rt.lastFullListing = now
+			if err := e.st.SetOfflineFullListing(it.ID, now.UnixMilli()); err != nil {
+				slog.Error("offline: store full listing", "err", err)
+			}
 		}
 		rt.lastNotifiedEr = false
 		// Local changes during the run that were not caused by the sync itself.
@@ -1022,14 +1239,14 @@ func (e *Engine) finishLocked(r *running, out sv.Msg) {
 			for _, rel := range leftover {
 				rt.pendingPaths[filepath.Join(it.StoragePath, rel)] = true
 			}
-			rt.due = minTime(rt.due, now.Add(time.Duration(e.settings().QuietPeriodSeconds)*time.Second))
+			rt.dueChange(now.Add(time.Duration(e.settings().QuietPeriodSeconds) * time.Second))
 		}
 		rt.duringRun = map[string]bool{}
 		// Prune deleted entries only when nothing changed locally during the
 		// run and the Selection did not change meanwhile (a new entry is not
 		// downloaded yet): only then does the local tree mirror the cloud.
 		if e.adjustSelectionLocked(&it, len(leftover) == 0 && !r.leftForLater && r.resyncGen == rt.resyncGen) {
-			rt.due = now
+			rt.dueChange(now)
 		}
 		if err := e.st.UpdateOfflineItem(it); err != nil {
 			slog.Error("offline: update item", "err", err)
@@ -1087,7 +1304,7 @@ func (e *Engine) finishLocked(r *running, out sv.Msg) {
 		it.State, it.LastError = StateError, renameCollisionPrefix+out.Error
 		_ = e.st.UpdateOfflineItem(it)
 		rt.retryCount++
-		rt.retryAt = now.Add(e.backoff(rt.retryCount))
+		rt.scheduleRetry(now.Add(e.backoff(rt.retryCount)), r.q.maintenance)
 		t := msg.New("offline.renameCollision", "path", out.Error)
 		e.log.Error("sync", it.ID, t, map[string]any{"runId": r.runID})
 		if !rt.lastNotifiedEr {
@@ -1100,7 +1317,7 @@ func (e *Engine) finishLocked(r *running, out sv.Msg) {
 			// Stopped without our request: retry soon, escalating if it
 			// keeps happening.
 			rt.retryCount++
-			rt.retryAt = now.Add(e.backoff(rt.retryCount))
+			rt.scheduleRetry(now.Add(e.backoff(rt.retryCount)), r.q.maintenance)
 		}
 		if it.State == StateSyncing {
 			it.State = StatePending
@@ -1113,7 +1330,7 @@ func (e *Engine) finishLocked(r *running, out sv.Msg) {
 			e.requestResyncLocked(&it)
 			it.State, it.LastError = StatePending, ""
 			_ = e.st.UpdateOfflineItem(it)
-			rt.retryAt = now
+			rt.scheduleRetry(now, r.q.maintenance)
 			e.log.Warn("sync", it.ID, msg.New("sync.listingsLost", "name", name), map[string]any{"runId": r.runID})
 			e.publishItemLocked(it)
 			return
@@ -1121,7 +1338,7 @@ func (e *Engine) finishLocked(r *running, out sv.Msg) {
 		it.State, it.LastError = StateError, out.Error
 		_ = e.st.UpdateOfflineItem(it)
 		rt.retryCount++
-		rt.retryAt = now.Add(e.backoff(rt.retryCount))
+		rt.scheduleRetry(now.Add(e.backoff(rt.retryCount)), r.q.maintenance)
 		t := msg.New("sync.failed", "name", name, "detail", out.Error)
 		if syncPanicked(out.Error) {
 			t = msg.New("sync.crashed", "name", name)

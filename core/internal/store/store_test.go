@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -19,6 +20,13 @@ func openTest(t *testing.T) *Store {
 	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
+
+// undoMigration7 removes the columns of migration 7, for tests that pretend an older schema.
+const undoMigration7 = `ALTER TABLE offline_items DROP COLUMN full_listing_at;
+ALTER TABLE sync_runs DROP COLUMN start_ms; ALTER TABLE sync_runs DROP COLUMN renames_ms;
+ALTER TABLE sync_runs DROP COLUMN listing_ms; ALTER TABLE sync_runs DROP COLUMN transfer_ms;
+ALTER TABLE sync_runs DROP COLUMN finish_ms;
+`
 
 func TestMigrationsAndReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cloudwire.db")
@@ -70,7 +78,7 @@ func TestMountFolderMigrationKeepsOldDefaultForExistingMounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Pretend the database predates migration 3 (and so the later ones).
-	if _, err := s.DB().Exec(`UPDATE schema_version SET version = 2;
+	if _, err := s.DB().Exec(undoMigration7 + `UPDATE schema_version SET version = 2;
 ALTER TABLE activity DROP COLUMN code; ALTER TABLE activity DROP COLUMN params;
 ALTER TABLE offline_items DROP COLUMN root_ino`); err != nil {
 		t.Fatal(err)
@@ -93,7 +101,7 @@ func TestActivityCodesMigrationKeepsOldEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Pretend the database predates migration 4 and holds an entry of that time.
-	if _, err := s.DB().Exec(`ALTER TABLE activity DROP COLUMN code; ALTER TABLE activity DROP COLUMN params;
+	if _, err := s.DB().Exec(undoMigration7 + `ALTER TABLE activity DROP COLUMN code; ALTER TABLE activity DROP COLUMN params;
 ALTER TABLE offline_items DROP COLUMN root_ino; UPDATE schema_version SET version = 3;
 INSERT INTO activity(ts,level,category,message) VALUES (1,'info','mount','Mount "NC" removed')`); err != nil {
 		t.Fatal(err)
@@ -130,7 +138,7 @@ func TestOfflineItemUpgradeAndUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An item stored before migration 5 has no Storage Location inode yet.
-	if _, err := s.DB().Exec(`ALTER TABLE offline_items DROP COLUMN root_ino; UPDATE schema_version SET version = 4;
+	if _, err := s.DB().Exec(undoMigration7 + `ALTER TABLE offline_items DROP COLUMN root_ino; UPDATE schema_version SET version = 4;
 INSERT INTO offline_items(id,connection_id,kind,remote_path,storage_path,excludes,created_at)
 VALUES ('of1','a','folder','Musik','/Users/mike/CloudWire/Musik','[]',1)`); err != nil {
 		t.Fatal(err)
@@ -166,7 +174,7 @@ func TestDAWAutosaveExcludesMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Items and a customised default list stored before migration 6; one item already has a pattern.
-	if _, err := s.DB().Exec(`UPDATE schema_version SET version = 5;
+	if _, err := s.DB().Exec(undoMigration7 + `UPDATE schema_version SET version = 5;
 INSERT INTO offline_items(id,connection_id,kind,remote_path,storage_path,excludes,created_at) VALUES
   ('of1','a','folder','Musik','/m','[".DS_Store","Stems/**"]',1),
   ('of2','a','folder','Cubase','/c','["Auto Saves/**"]',1),
@@ -222,7 +230,7 @@ func TestSettingsDefaultsAndMergePatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.QuietPeriodSeconds != 60 || st.Bandwidth.DownloadMiBps != 20 || !st.PauseRules.CPU.Enabled || st.Log.Level != "info" {
+	if st.QuietPeriodSeconds != 30 || st.Bandwidth.DownloadMiBps != 20 || !st.PauseRules.CPU.Enabled || st.Log.Level != "info" {
 		t.Fatalf("defaults wrong: %+v", st)
 	}
 	if st.PauseRules.StudioMode.Enabled || st.PauseRules.StudioMode.Apps == nil {
@@ -253,6 +261,80 @@ func TestSettingsDefaultsAndMergePatch(t *testing.T) {
 	st, _ = s.UpdateSettings(map[string]any{"pauseRules": nil})
 	if st.PauseRules.CPU.ThresholdPercent != 70 {
 		t.Fatalf("null must reset to default, got %d", st.PauseRules.CPU.ThresholdPercent)
+	}
+}
+
+func TestRunPhasesAndFullListing(t *testing.T) {
+	s := openTest(t)
+	_ = s.InsertConnection(Connection{ID: "c1", Name: "NC", Kind: "remote", RcloneRemote: "cw-c1", Provider: "local", CreatedAt: 1})
+	for _, id := range []string{"x", "y"} {
+		if err := s.InsertOfflineItem(OfflineItem{ID: id, ConnectionID: "c1", Kind: "folder", RemotePath: id, StoragePath: "/tmp/" + id, State: "idle", CreatedAt: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(item, kind, status string, phases *RunPhases, ms int64) int64 {
+		t.Helper()
+		id, err := s.StartRun(item, kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishRun(SyncRun{ID: id, Status: status, Phases: phases}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DB().Exec(`UPDATE sync_runs SET started_at = finished_at - ? WHERE id=?`, ms, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	phasesOf := func(id int64) [5]sql.NullInt64 {
+		t.Helper()
+		var v [5]sql.NullInt64
+		if err := s.DB().QueryRow(`SELECT start_ms,renames_ms,listing_ms,transfer_ms,finish_ms FROM sync_runs WHERE id=?`, id).
+			Scan(&v[0], &v[1], &v[2], &v[3], &v[4]); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	withPhases := run("x", "bisync", "ok", &RunPhases{Start: 1, Renames: 2, Listing: 3, Transfer: 4, Finish: 5}, 5000)
+	for i, v := range phasesOf(withPhases) {
+		if !v.Valid || v.Int64 != int64(i+1) {
+			t.Fatalf("phase %d stored as %+v", i, v)
+		}
+	}
+	migration := run("y", "vault-migrate", "ok", nil, 1000)
+	for i, v := range phasesOf(migration) {
+		if v.Valid {
+			t.Fatalf("run without phases stored phase %d: %+v", i, v)
+		}
+	}
+	run("x", "bisync", "ok", nil, 7000)
+	run("x", "bisync", "error", nil, 9000)
+	run("y", "bisync", "error", nil, 3000)
+	durations, err := s.LastRunDurations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(durations) != 1 || durations["x"] != 7000 {
+		t.Fatalf("last ok bisync durations %v, want x=7000 only", durations)
+	}
+
+	if err := s.SetOfflineFullListing("x", 12345); err != nil {
+		t.Fatal(err)
+	}
+	it, err := s.OfflineItem("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	it.State = "syncing"
+	if err := s.UpdateOfflineItem(it); err != nil {
+		t.Fatal(err)
+	}
+	listings, err := s.OfflineFullListings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listings) != 1 || listings["x"] != 12345 {
+		t.Fatalf("full listings %v, want x=12345 kept across an item update", listings)
 	}
 }
 

@@ -87,7 +87,7 @@ enum DemoData {
         [{"id":"of0000000001","connectionId":"nc0000000001","kind":"folder","remotePath":"Musik/Projekte/Album 2026",
           "files":[],"storagePath":"/Users/mike/CloudWire/Nextcloud/Musik/Projekte/Album 2026","excludes":[],"advanced":{},
           "state":"syncing","reason":"","lastSyncAt":\#(now - 10 * minute),"needsResync":false,"createdAt":0,
-          "progress":{"bytes":734003200,"totalBytes":1288490188,"transfers":3,"eta":95},"isVault":false},
+          "progress":{"bytes":734003200,"totalBytes":1288490188,"transfers":3,"eta":95,"phase":"transferring"},"isVault":false},
          {"id":"of0000000002","connectionId":"nc0000000001","kind":"folder","remotePath":"Musik/Samples/Drums",
           "files":[],"storagePath":"/Volumes/Studio SSD/Samples/Drums","excludes":[".DS_Store","._*","*.reapeaks","Backups/**"],
           "advanced":{"Transfers":8},"state":"idle","reason":"","lastSyncAt":\#(now - 2 * minute),"needsResync":false,

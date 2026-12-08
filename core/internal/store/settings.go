@@ -95,7 +95,7 @@ func DefaultSettings() Settings {
 		MenuBarIcon:           true,
 		BaseFolder:            "~/CloudWire",
 		MountFolder:           "~/CloudWire/Mounts",
-		QuietPeriodSeconds:    60,
+		QuietPeriodSeconds:    30,
 		PollIntervalSeconds:   60,
 		NextcloudEtagSeconds:  60,
 		GenericCheckSeconds:   300,

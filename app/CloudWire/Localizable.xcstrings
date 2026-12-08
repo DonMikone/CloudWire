@@ -1838,6 +1838,16 @@
         }
       }
     },
+    "Comparing with the cloud…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergleiche mit der Cloud…"
+          }
+        }
+      }
+    },
     "Complete the sign-in in your browser. CloudWire continues automatically." : {
       "localizations" : {
         "de" : {
@@ -3195,6 +3205,16 @@
         }
       }
     },
+    "Finishing…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schließe ab…"
+          }
+        }
+      }
+    },
     "First start: conflict label “%@”, Studio Mode apps detected: %lld" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3746,6 +3766,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Protokollstufe"
+          }
+        }
+      }
+    },
+    "Looking for renames…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suche Umbenennungen…"
           }
         }
       }
@@ -6460,6 +6490,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Hintergrunddienst wird gestartet…"
+          }
+        }
+      }
+    },
+    "Starting…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Startet…"
           }
         }
       }

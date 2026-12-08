@@ -141,7 +141,12 @@ type SyncRun struct {
 	Conflicts   int    `json:"conflicts"`
 	Bytes       int64  `json:"bytes"`
 	Error       string `json:"error"`
+	// Phases is stored only, not part of the API; nil for Vault migrations.
+	Phases *RunPhases `json:"-"`
 }
+
+// RunPhases is how long a bisync run spent in each phase, in milliseconds.
+type RunPhases struct{ Start, Renames, Listing, Transfer, Finish int64 }
 
 // SyncRunFile is one file touched by a run.
 type SyncRunFile struct {
@@ -164,8 +169,14 @@ func (s *Store) FinishRun(r SyncRun, files []SyncRunFile) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE sync_runs SET finished_at=?,status=?,transferred=?,deleted=?,conflicts=?,bytes=?,error=? WHERE id=?`,
-		Now(), r.Status, r.Transferred, r.Deleted, r.Conflicts, r.Bytes, nullString(r.Error), r.ID); err != nil {
+	var phases [5]any
+	if p := r.Phases; p != nil {
+		phases = [5]any{p.Start, p.Renames, p.Listing, p.Transfer, p.Finish}
+	}
+	if _, err := tx.Exec(`UPDATE sync_runs SET finished_at=?,status=?,transferred=?,deleted=?,conflicts=?,bytes=?,error=?,
+start_ms=?,renames_ms=?,listing_ms=?,transfer_ms=?,finish_ms=? WHERE id=?`,
+		Now(), r.Status, r.Transferred, r.Deleted, r.Conflicts, r.Bytes, nullString(r.Error),
+		phases[0], phases[1], phases[2], phases[3], phases[4], r.ID); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
@@ -226,6 +237,26 @@ func (s *Store) RunFiles(runID int64) ([]SyncRunFile, error) {
 			return nil, err
 		}
 		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// LastRunDurations returns, per item, how long its last successful bisync run took in milliseconds.
+func (s *Store) LastRunDurations() (map[string]int64, error) {
+	rows, err := s.db.Query(`SELECT item_id, finished_at - started_at FROM sync_runs
+WHERE id IN (SELECT max(id) FROM sync_runs WHERE kind='bisync' AND status='ok' AND finished_at IS NOT NULL GROUP BY item_id)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var ms int64
+		if err := rows.Scan(&id, &ms); err != nil {
+			return nil, err
+		}
+		out[id] = ms
 	}
 	return out, rows.Err()
 }

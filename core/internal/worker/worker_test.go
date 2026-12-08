@@ -84,6 +84,9 @@ func TestBisyncWaitsForRenameBookkeeping(t *testing.T) {
 
 	// Stopped while the engine records the renames: no sync.
 	cmds, msgs := bisyncWorker(t, job)
+	if m := next(t, msgs, "phase"); m.Phase != sv.PhaseRenames {
+		t.Fatalf("first phase %q, want %q", m.Phase, sv.PhaseRenames)
+	}
 	if m := next(t, msgs, "renames"); len(m.Renames) != 0 {
 		t.Fatalf("renames without a snapshot: %+v", m.Renames)
 	}
@@ -96,6 +99,11 @@ func TestBisyncWaitsForRenameBookkeeping(t *testing.T) {
 	cmds, msgs = bisyncWorker(t, job)
 	next(t, msgs, "renames")
 	cmds <- sv.Command{Cmd: "continue", Bisync: params(local)}
+	for _, want := range []string{sv.PhaseListing, sv.PhaseFinishing} {
+		if m := next(t, msgs, "phase"); m.Phase != want {
+			t.Fatalf("phase %q, want %q", m.Phase, want)
+		}
+	}
 	if res := next(t, msgs, "result"); res.Status != sv.StatusOK {
 		t.Fatalf("result %+v", res)
 	}

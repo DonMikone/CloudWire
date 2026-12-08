@@ -6,4 +6,6 @@ Consequences: the cache is a separate file in the bisync workdir (`*.path2.lsc`)
 
 Amendment (docs/adr/0014): a delete on Path1 whose evidence is a Path2 entry missing from a cached folder listing is confirmed by a fresh `PROPFIND` of that folder before it runs, because a stale ETag would otherwise turn into a local deletion; the cache ships only together with ADR 0014.
 
+Amendment (docs/adr/0015): `refresh` runs only when the item's last complete listing is older than 6 hours (also at Core start), after a failed run, a confirmed Mass-Delete Guard stop or a resync; the hourly safety run otherwise uses the cache.
+
 Considered: `Depth: infinity` PROPFIND as a ListR. Rejected: one huge response per run, discouraged by Nextcloud for large trees, unsupported by other servers, and still a full listing. Considered: skipping bisync entirely when neither FSEvents nor the ETag check saw a change. Rejected: bisync must build its listings each run, and FSEvents history is lost across Core restarts. Considered: reusing the previous `*.path2.lst` as the cache. Rejected: `modifyListing` patches it after the march and rollbacks write old values back, so it is not a record of the server's state. Considered: more parallel listings only (32+). Rejected for hosted servers; the cache removes the requests instead of crowding them.

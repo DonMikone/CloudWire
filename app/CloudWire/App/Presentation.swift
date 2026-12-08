@@ -166,6 +166,20 @@ extension OfflineState {
     }
 }
 
+extension SyncProgress {
+    /// What a run is doing before bytes move; nil once it transfers (bytes are shown instead).
+    var phaseLabel: String? {
+        if bytes > 0 || transfers > 0 { return nil }
+        switch phase {
+        case "starting": return String(localized: "Starting…")
+        case "renames": return String(localized: "Looking for renames…")
+        case "listing": return String(localized: "Comparing with the cloud…")
+        case "finishing": return String(localized: "Finishing…")
+        default: return nil
+        }
+    }
+}
+
 enum PauseReason {
     /// Localised text for a pause rule id or Offline Item pause reason.
     static func label(_ id: String) -> String {

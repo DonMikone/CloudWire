@@ -179,6 +179,8 @@ struct MenuBarView: View {
                         }
                         if item.state == .syncing, let fraction = item.progress?.fraction {
                             ProgressView(value: fraction).controlSize(.small)
+                        } else if item.state == .syncing, let label = item.progress?.phaseLabel {
+                            Text(label).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }

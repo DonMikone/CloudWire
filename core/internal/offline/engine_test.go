@@ -230,23 +230,23 @@ func TestQuietPeriodRestartsOnEachChange(t *testing.T) {
 	t0 := h.now
 	h.e.localChange("a", "Song.wav", t0)
 	h.step()
-	h.now = t0.Add(30 * time.Second)
+	h.now = t0.Add(15 * time.Second)
 	h.e.localChange("a", "Song.wav", h.now)
-	h.now = t0.Add(60 * time.Second)
+	h.now = t0.Add(30 * time.Second)
 	h.step()
 	if n := len(h.started()); n != 0 {
 		t.Fatalf("sync started %d jobs before the quiet period after the last change ended", n)
 	}
-	h.now = t0.Add(89 * time.Second)
+	h.now = t0.Add(44 * time.Second)
 	h.step()
 	if len(h.started()) != 0 {
 		t.Fatal("started one second early")
 	}
-	h.now = t0.Add(90 * time.Second)
+	h.now = t0.Add(45 * time.Second)
 	h.step()
 	jobs := h.started()
 	if len(jobs) != 1 || jobs[0].job.Type != sv.JobBisync || jobs[0].job.ID != "a" || !jobs[0].job.Background {
-		t.Fatalf("expected one background bisync job for a at t0+90s, got %+v", jobs)
+		t.Fatalf("expected one background bisync job for a at t0+45s, got %+v", jobs)
 	}
 	// Excluded names never trigger a sync.
 	h.e.localChange("a", ".DS_Store", h.now)
@@ -331,6 +331,344 @@ func TestFIFOOneJobAtATime(t *testing.T) {
 	}
 	if it := h.state("b"); it.State != StateIdle || it.LastSyncAt == nil || it.NeedsResync {
 		t.Fatalf("b after ok run: %+v", it)
+	}
+}
+
+// listingCacheOf returns the listingCache param a bisync job was started with.
+func listingCacheOf(t *testing.T, j *fakeJob) any {
+	t.Helper()
+	var p map[string]any
+	if err := json.Unmarshal(j.job.Bisync, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p["listingCache"]
+}
+
+// stopState reports whether a job was stopped and with which grace.
+func stopState(j *fakeJob) (bool, time.Duration) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.stopped, j.grace
+}
+
+// dueMaintenance makes the items due for a Maintenance Run now.
+func (h *harness) dueMaintenance(ids ...string) {
+	h.e.mu.Lock()
+	defer h.e.mu.Unlock()
+	for _, id := range ids {
+		h.e.rt[id].dueMaintenance(h.now)
+	}
+}
+
+// lastJob returns the latest started job and checks it belongs to id.
+func (h *harness) lastJob(id string, n int) *fakeJob {
+	h.t.Helper()
+	jobs := h.started()
+	if len(jobs) != n || jobs[n-1].job.ID != id {
+		ids := []string{}
+		for _, j := range jobs {
+			ids = append(ids, j.job.ID)
+		}
+		h.t.Fatalf("want %d jobs, the last for %s; got %v", n, id, ids)
+	}
+	return jobs[n-1]
+}
+
+// changeA changes a file of a and lets its Quiet Period pass: a Change Run of a waits.
+func (h *harness) changeA() {
+	h.e.localChange("a", "x.wav", h.now)
+	h.now = h.now.Add(h.e.settleTime())
+	h.step()
+}
+
+func TestChangeRunPreemptsMaintenanceRun(t *testing.T) {
+	h := newHarness(t)
+	h.addItem("a")
+	h.addItem("b")
+	h.e.mu.Lock()
+	h.e.rt["b"].remote = &remoteWatch{kind: remoteETag}
+	h.e.mu.Unlock()
+	h.dueMaintenance("b")
+	h.step()
+	b := h.lastJob("b", 1)
+	if got := listingCacheOf(t, b); got != ListingCacheRefresh {
+		t.Fatalf("first run of b: listingCache %v", got)
+	}
+	h.changeA()
+	h.waitIdle()
+	if stopped, grace := stopState(b); !stopped || grace != stopGrace {
+		t.Fatalf("Maintenance Run of b not stopped cleanly for a's Change Run: stopped %v grace %v", stopped, grace)
+	}
+	h.step()
+	h.lastJob("a", 2).complete(sv.StatusOK, "")
+	h.waitIdle()
+	h.step()
+	// The stopped run still lists the cloud completely: only a success renews the cache.
+	if got := listingCacheOf(t, h.lastJob("b", 3)); got != ListingCacheRefresh {
+		t.Fatalf("b after preemption: listingCache %v, want refresh", got)
+	}
+}
+
+func TestMaintenanceRunPreemptedAtMostTwice(t *testing.T) {
+	h := newHarness(t)
+	h.addItem("a")
+	h.addItem("b")
+	h.dueMaintenance("b")
+	h.step()
+	n := 1
+	b := h.lastJob("b", n)
+	for range maxPreemptions {
+		h.changeA()
+		h.waitIdle()
+		if stopped, _ := stopState(b); !stopped {
+			t.Fatal("Maintenance Run not stopped for a Change Run")
+		}
+		h.step()
+		n++
+		h.lastJob("a", n).complete(sv.StatusOK, "")
+		h.waitIdle()
+		h.step()
+		n++
+		b = h.lastJob("b", n)
+	}
+	h.changeA()
+	h.e.mu.Lock()
+	stopping := h.e.cur == nil || h.e.cur.stopping
+	h.e.mu.Unlock()
+	if stopping {
+		t.Fatal("Maintenance Run stopped a third time")
+	}
+	b.complete(sv.StatusOK, "")
+	h.waitIdle()
+	h.e.mu.Lock()
+	preempted := h.e.rt["b"].preempted
+	h.e.mu.Unlock()
+	if preempted != 0 {
+		t.Fatalf("preempted %d after a successful run, want 0", preempted)
+	}
+	h.step()
+	h.lastJob("a", n+1)
+}
+
+func TestMaintenanceRunsShortestFirst(t *testing.T) {
+	h := newHarness(t)
+	for _, id := range []string{"a", "b", "c"} {
+		h.addItem(id)
+	}
+	h.e.mu.Lock()
+	h.e.rt["a"].lastDuration = 4 * time.Minute
+	h.e.rt["b"].lastDuration = 40 * time.Second
+	h.e.mu.Unlock()
+	h.dueMaintenance("a", "b", "c")
+	h.step()
+	for i, id := range []string{"c", "b", "a"} {
+		h.lastJob(id, i+1).complete(sv.StatusOK, "")
+		h.waitIdle()
+		h.step()
+	}
+	// A Change Run goes before a shorter Maintenance Run.
+	h.e.mu.Lock()
+	h.e.rt["c"].dueMaintenance(h.now)
+	h.e.rt["a"].dueChange(h.now)
+	h.e.mu.Unlock()
+	h.step()
+	h.lastJob("a", 4)
+}
+
+func TestFailedMaintenanceRetriesAsMaintenance(t *testing.T) {
+	h := newHarness(t)
+	h.addItem("a")
+	h.addItem("b")
+	h.dueMaintenance("b")
+	h.step()
+	h.lastJob("b", 1).complete(sv.StatusError, "boom")
+	h.waitIdle()
+	h.e.mu.Lock()
+	h.now = h.e.rt["b"].retryAt
+	h.e.mu.Unlock()
+	h.step()
+	b := h.lastJob("b", 2)
+	h.e.mu.Lock()
+	maintenance := h.e.cur != nil && h.e.cur.q.maintenance
+	h.e.mu.Unlock()
+	if !maintenance {
+		t.Fatal("retry of a Maintenance Run must stay a Maintenance Run")
+	}
+	h.changeA()
+	h.waitIdle()
+	if stopped, _ := stopState(b); !stopped {
+		t.Fatal("retried Maintenance Run not stopped for a Change Run")
+	}
+	h.step()
+	h.lastJob("a", 3)
+}
+
+// curMaintenance reports whether a run is going and whether it is a Maintenance Run.
+func (h *harness) curMaintenance() (running, maintenance bool) {
+	h.e.mu.Lock()
+	defer h.e.mu.Unlock()
+	if h.e.cur == nil || h.e.cur.stopping {
+		return false, false
+	}
+	return true, h.e.cur.q.maintenance
+}
+
+func TestSyncNowMakesQueuedMaintenanceRunAChangeRun(t *testing.T) {
+	h := newHarness(t)
+	h.addItem("a")
+	h.addItem("b")
+	h.dueMaintenance("a", "b")
+	h.step()
+	first := h.started()[0]
+	other := "b"
+	if first.job.ID == "b" {
+		other = "a"
+	}
+	if err := h.e.SyncNow(other); err != nil {
+		t.Fatal(err)
+	}
+	h.step()
+	h.waitIdle()
+	if stopped, _ := stopState(first); !stopped {
+		t.Fatal("Sync Now of a queued item must stop the running Maintenance Run")
+	}
+	h.step()
+	h.lastJob(other, 2)
+	if running, maintenance := h.curMaintenance(); !running || maintenance {
+		t.Fatalf("Sync Now runs as a Change Run: running %v maintenance %v", running, maintenance)
+	}
+}
+
+func TestMaintenanceRunWithChangeDueIsNotPreempted(t *testing.T) {
+	h := newHarness(t)
+	h.addItem("a")
+	h.addItem("b")
+	h.dueMaintenance("b")
+	h.step()
+	h.lastJob("b", 1)
+	// A cloud change of b during its run: b runs again right after.
+	h.e.mu.Lock()
+	h.e.rt["b"].dueChange(h.now)
+	h.e.mu.Unlock()
+	h.changeA()
+	if running, _ := h.curMaintenance(); !running {
+		t.Fatal("a run of an item with a Change Run due was stopped; it would restart ahead of a")
+	}
+}
+
+func TestPendingChangeRetryStaysChangeRun(t *testing.T) {
+	h := newHarness(t)
+	h.addItem("a")
+	h.addItem("b")
+	h.e.mu.Lock()
+	h.e.rt["b"].dueChange(h.now)
+	h.e.mu.Unlock()
+	h.step()
+	h.lastJob("b", 1).complete(sv.StatusError, "boom")
+	h.waitIdle()
+	// Before the retry a Maintenance Run of b starts and is stopped for a.
+	h.dueMaintenance("b")
+	h.step()
+	h.lastJob("b", 2)
+	h.changeA()
+	h.waitIdle()
+	h.step()
+	h.lastJob("a", 3).complete(sv.StatusOK, "")
+	h.waitIdle()
+	h.e.mu.Lock()
+	h.now = h.e.rt["b"].retryAt
+	h.e.mu.Unlock()
+	h.step()
+	h.lastJob("b", 4)
+	if running, maintenance := h.curMaintenance(); !running || maintenance {
+		t.Fatalf("retry of a failed Change Run: running %v maintenance %v", running, maintenance)
+	}
+}
+
+func TestCoreStartFullListingFollowsPersistedTime(t *testing.T) {
+	h := newHarness(t)
+	h.addItem("a")
+	h.addItem("b")
+	if err := h.st.SetOfflineFullListing("a", h.now.Add(-time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.st.SetOfflineFullListing("b", h.now.Add(-7*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	items, err := h.st.OfflineItems()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.e.mu.Lock()
+	h.e.startItemsLocked(items, h.now)
+	h.e.rt["a"].remote = &remoteWatch{kind: remoteETag}
+	h.e.rt["b"].remote = &remoteWatch{kind: remoteETag}
+	h.e.mu.Unlock()
+	want := map[string]any{"a": ListingCacheUse, "b": ListingCacheRefresh}
+	for n := 1; n <= 2; n++ {
+		h.step()
+		jobs := h.started()
+		if len(jobs) != n {
+			t.Fatalf("%d jobs, want %d", len(jobs), n)
+		}
+		j := jobs[n-1]
+		if got := listingCacheOf(t, j); got != want[j.job.ID] {
+			t.Fatalf("%s at Core start: listingCache %v, want %v", j.job.ID, got, want[j.job.ID])
+		}
+		j.complete(sv.StatusOK, "")
+		h.waitIdle()
+	}
+	got, err := h.st.OfflineFullListings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["b"] != h.now.UnixMilli() || got["a"] != h.now.Add(-time.Hour).UnixMilli() {
+		t.Fatalf("full listing times %v", got)
+	}
+}
+
+func TestRunPhasesAreTimedAndPublished(t *testing.T) {
+	h := newHarness(t)
+	h.addItem("a")
+	h.e.mu.Lock()
+	h.e.rt["a"].dueChange(h.now)
+	h.e.mu.Unlock()
+	h.step()
+	j := h.lastJob("a", 1)
+	phase := func(want string) {
+		t.Helper()
+		h.e.mu.Lock()
+		defer h.e.mu.Unlock()
+		if p := h.e.rt["a"].progress; p == nil || p.Phase != want {
+			t.Fatalf("progress %+v, want phase %s", p, want)
+		}
+	}
+	phase(sv.PhaseStarting)
+	h.now = h.now.Add(3 * time.Second)
+	j.h.OnMsg(sv.Msg{Type: "phase", Phase: sv.PhaseListing})
+	phase(sv.PhaseListing)
+	h.now = h.now.Add(5 * time.Second)
+	j.h.OnLog(sv.LogLine{Level: "info", Msg: "Applying changes"})
+	phase(sv.PhaseTransferring)
+	j.h.OnMsg(sv.Msg{Type: "phase", Phase: sv.PhaseListing})
+	phase(sv.PhaseTransferring)
+	h.now = h.now.Add(7 * time.Second)
+	j.h.OnMsg(sv.Msg{Type: "phase", Phase: sv.PhaseFinishing})
+	phase(sv.PhaseFinishing)
+	h.now = h.now.Add(2 * time.Second)
+	j.complete(sv.StatusOK, "")
+	h.waitIdle()
+	runs, err := h.st.Runs("a", 1)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs %v %v", runs, err)
+	}
+	var got store.RunPhases
+	if err := h.st.DB().QueryRow(`SELECT start_ms,renames_ms,listing_ms,transfer_ms,finish_ms FROM sync_runs WHERE id=?`, runs[0].ID).
+		Scan(&got.Start, &got.Renames, &got.Listing, &got.Transfer, &got.Finish); err != nil {
+		t.Fatal(err)
+	}
+	if want := (store.RunPhases{Start: 3000, Listing: 5000, Transfer: 7000, Finish: 2000}); got != want {
+		t.Fatalf("phases %+v, want %+v", got, want)
 	}
 }
 
@@ -586,27 +924,26 @@ func TestListingCacheModeFollowsSafetyRunsAndFailures(t *testing.T) {
 		h.step()
 		jobs := h.started()
 		j := jobs[len(jobs)-1]
-		var p map[string]any
-		if err := json.Unmarshal(j.job.Bisync, &p); err != nil {
-			t.Fatal(err)
-		}
 		j.complete(status, "boom")
 		h.waitIdle()
-		return p["listingCache"]
+		return listingCacheOf(t, j)
 	}
 	steps := []struct {
 		name, status string
 		safety       bool
+		advance      time.Duration
 		want         any
 	}{
-		{"Core start", sv.StatusOK, false, ListingCacheRefresh},
-		{"next run", sv.StatusOK, false, ListingCacheUse},
-		{"safety run", sv.StatusOK, true, ListingCacheRefresh},
-		{"after the safety run", sv.StatusError, false, ListingCacheUse},
-		{"retry after a failure", sv.StatusOK, false, ListingCacheRefresh},
-		{"after the retry", sv.StatusOK, false, ListingCacheUse},
+		{"Core start", sv.StatusOK, false, 0, ListingCacheRefresh},
+		{"next run", sv.StatusOK, false, 0, ListingCacheUse},
+		{"safety run within 6 h", sv.StatusOK, true, 0, ListingCacheUse},
+		{"safety run", sv.StatusOK, true, FullListingInterval, ListingCacheRefresh},
+		{"after the safety run", sv.StatusError, false, 0, ListingCacheUse},
+		{"retry after a failure", sv.StatusOK, false, 0, ListingCacheRefresh},
+		{"after the retry", sv.StatusOK, false, 0, ListingCacheUse},
 	}
 	for _, s := range steps {
+		h.now = h.now.Add(s.advance)
 		if s.safety {
 			h.e.mu.Lock()
 			h.e.rt["a"].nextSafety = h.now

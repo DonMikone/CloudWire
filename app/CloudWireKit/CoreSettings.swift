@@ -41,7 +41,7 @@ public struct CoreSettings: Decodable, Sendable, Hashable {
         menuBarIcon = c.bool("menuBarIcon", true)
         baseFolder = c.string("baseFolder", "~/CloudWire")
         mountFolder = c.string("mountFolder", "~/CloudWire/Mounts")
-        quietPeriodSeconds = c.int("quietPeriodSeconds", 60)
+        quietPeriodSeconds = c.int("quietPeriodSeconds", 30)
         pollIntervalSeconds = c.int("pollIntervalSeconds", 60)
         nextcloudEtagSeconds = c.int("nextcloudEtagSeconds", 60)
         genericCheckSeconds = c.int("genericCheckSeconds", 300)

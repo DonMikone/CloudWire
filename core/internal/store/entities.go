@@ -260,6 +260,32 @@ func (s *Store) SetOfflineETag(id, etag string) error {
 	return err
 }
 
+// SetOfflineFullListing stores when an item last listed the cloud completely (Unix ms).
+// It is written separately so concurrent item updates never roll it back.
+func (s *Store) SetOfflineFullListing(id string, ms int64) error {
+	_, err := s.db.Exec(`UPDATE offline_items SET full_listing_at=? WHERE id=?`, ms, id)
+	return err
+}
+
+// OfflineFullListings returns, per item, when it last listed the cloud completely (Unix ms).
+func (s *Store) OfflineFullListings() (map[string]int64, error) {
+	rows, err := s.db.Query(`SELECT id, full_listing_at FROM offline_items WHERE full_listing_at IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var ms int64
+		if err := rows.Scan(&id, &ms); err != nil {
+			return nil, err
+		}
+		out[id] = ms
+	}
+	return out, rows.Err()
+}
+
 // DeleteOfflineItem removes an Offline Item.
 func (s *Store) DeleteOfflineItem(id string) error {
 	_, err := s.db.Exec(`DELETE FROM offline_items WHERE id=?`, id)

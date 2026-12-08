@@ -319,7 +319,7 @@ func (e *Engine) Create(ctx context.Context, p CreateParams) (DTO, error) {
 	now := e.Now()
 	e.mu.Lock()
 	rt := e.itemRT(it.ID)
-	rt.due = now
+	rt.dueChange(now)
 	e.scheduleChecks(it, rt, now)
 	d := e.dtoLocked(it)
 	e.mu.Unlock()
@@ -352,7 +352,7 @@ func (e *Engine) mergeSelection(snapshot store.OfflineItem, entries []string) (D
 	if err := WriteFilters(e.paths, ex); err != nil {
 		return DTO{}, err
 	}
-	e.itemRT(ex.ID).due = e.Now()
+	e.itemRT(ex.ID).dueChange(e.Now())
 	e.log.Info("offline", ex.ID, msg.New("offline.filesAdded", "count", len(added), "name", ItemName(ex)), added)
 	d := e.dtoLocked(ex)
 	e.pub.Publish("offline.status", d)
@@ -390,7 +390,7 @@ func (e *Engine) Update(ctx context.Context, p UpdateParams) (DTO, error) {
 		if err := WriteFilters(e.paths, it); err != nil {
 			return DTO{}, err
 		}
-		e.itemRT(it.ID).due = e.Now()
+		e.itemRT(it.ID).dueChange(e.Now())
 		e.log.Info("offline", it.ID, msg.New("offline.settingsChanged", "name", ItemName(it)), nil)
 		e.poke()
 	}
@@ -635,7 +635,7 @@ func (e *Engine) restartItem(it store.OfflineItem) DTO {
 	e.mu.Lock()
 	rt := e.itemRT(it.ID)
 	rt.busy = false
-	rt.due = e.Now()
+	rt.dueChange(e.Now())
 	rt.pendingPaths = map[string]bool{}
 	d := e.dtoLocked(it)
 	e.mu.Unlock()
@@ -877,6 +877,7 @@ func (e *Engine) enqueueLocked(q queued) {
 		if e.queue[i].key() == q.key() {
 			e.queue[i].ignorePause = e.queue[i].ignorePause || q.ignorePause
 			e.queue[i].force = e.queue[i].force || q.force
+			e.queue[i].maintenance = e.queue[i].maintenance && q.maintenance
 			return
 		}
 	}
@@ -1087,7 +1088,7 @@ const sleepHold = 2 * time.Minute
 
 // Sleep stops the running job cleanly before the Mac sleeps and returns once
 // it ended (the caller holds the sleep back meanwhile). No job starts until
-// Wake; the stopped one runs again first.
+// Wake; the stopped one runs again first unless a Change Run waits (docs/adr/0015).
 func (e *Engine) Sleep() {
 	e.mu.Lock()
 	e.asleepUntil = e.Now().Add(sleepHold)
@@ -1131,7 +1132,7 @@ func (e *Engine) Wake() {
 		if rt.remote != nil && rt.remote.kind == remoteETag {
 			rt.nextRemote = now
 		} else {
-			rt.due = minTime(rt.due, now)
+			rt.dueMaintenance(now)
 		}
 	}
 	e.mu.Unlock()

@@ -172,6 +172,7 @@ private struct OfflineRow: View {
     }
 
     private func progressText(_ progress: SyncProgress) -> String {
+        if let label = progress.phaseLabel { return label }
         guard progress.fraction != nil else {
             return String(localized: "\(Format.bytes(progress.bytes)) transferred")
         }

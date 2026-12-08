@@ -304,6 +304,7 @@ func runBisync(job sv.Job, cmds <-chan sv.Command, out *emitter) int {
 	bisync.LocalTrash = platform.MoveToTrash
 	id := job.Identity
 	if id != nil {
+		out.emit(sv.Msg{Type: "phase", Phase: sv.PhaseRenames})
 		next, ok := runRenames(id, cmds, out)
 		if !ok {
 			return 0
@@ -320,6 +321,7 @@ func runBisync(job sv.Job, cmds <-chan sv.Command, out *emitter) int {
 		}
 	}
 	params["_async"] = true
+	out.emit(sv.Msg{Type: "phase", Phase: sv.PhaseListing})
 	jobID, err := startAsync("sync/bisync", params)
 	if err != nil {
 		out.emit(sv.Msg{Type: "result", Status: sv.StatusError, Error: err.Error()})
@@ -335,6 +337,7 @@ func runBisync(job sv.Job, cmds <-chan sv.Command, out *emitter) int {
 	case st.Success:
 		res.Status = sv.StatusOK
 		if id != nil {
+			out.emit(sv.Msg{Type: "phase", Phase: sv.PhaseFinishing})
 			workdir, _ := params["workdir"].(string)
 			if err := captureIdentity(id, workdir); err != nil {
 				fs.Infof(nil, "identity snapshot: %v", err)

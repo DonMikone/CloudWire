@@ -141,7 +141,7 @@ Design decisions are recorded in [`docs/adr`](docs/adr), and the project vocabul
 ## Performance and robustness
 
 - **Background priority.** Every sync and migration runs in its own process with `PRIO_DARWIN_BG`, the lowest CPU priority with throttled disk and network I/O. "Sync now" keeps that priority and the bandwidth limit.
-- **Pause Rules.** Syncing waits for a 60-second Quiet Period after local changes, and it stops while Studio Mode apps run, on battery, on metered networks, or when the CPU is busy. A running sync is stopped cleanly within seconds, also before the Mac sleeps, and resumes later.
+- **Pause Rules.** Syncing waits for a 30-second Quiet Period after local changes, and it stops while Studio Mode apps run, on battery, on metered networks, or when the CPU is busy. A running sync is stopped cleanly within seconds, also before the Mac sleeps, and resumes later. Syncs of changed files go first: a routine check of another item gives way to them.
 - **Updates wait for your session.** After an update, the background service restarts into the new version only when no sync is running and no Studio Mode app is open; until then the App shows the update as pending.
 - **Process isolation.** Each Mount runs in its own worker process. A stuck or crashing Mount cannot stall the others or the supervisor. Workers are health-checked every minute and after wake or network changes, and restarted with backoff.
 - **Mounts survive worker restarts.** An NFS Mount's server listens on a fixed localhost port and keeps its file handles on disk. When a worker is restarted, the new one takes over that port and the macOS NFS client simply reconnects, usually within a few seconds; the volume never disappears from Finder.

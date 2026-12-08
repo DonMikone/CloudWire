@@ -169,4 +169,14 @@ struct CoreTextTests {
         #expect(fine.space == nil)
         #expect(fine.fits)
     }
+
+    @Test("Progress decodes its phase")
+    func progressPhase() throws {
+        let listing = try decode(OfflineProgressEvent.self, #"""
+            {"id":"o1","bytes":0,"totalBytes":0,"transfers":0,"eta":null,"phase":"listing"}
+            """#)
+        #expect(listing.progress.phase == "listing")
+        let older = try decode(OfflineProgressEvent.self, #"{"id":"o1","bytes":5,"totalBytes":9,"transfers":1,"eta":null}"#)
+        #expect(older.progress.phase == "")
+    }
 }

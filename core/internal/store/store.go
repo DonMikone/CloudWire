@@ -74,6 +74,14 @@ ALTER TABLE activity ADD COLUMN params TEXT;`,
 	// Migration 6: DAW autosave folders joined the default excludes (docs/adr/0014); existing
 	// Offline Items and a customised default list get them too, the user's own patterns stay.
 	appendExcludesSQL("*.logicx/Alternatives/*/Autosave/**", "*.band/Alternatives/*/Autosave/**", "Auto Saves/**"),
+	// Migration 7: per-phase run durations (DB only) and the time of an Offline Item's last
+	// complete cloud listing (docs/adr/0015).
+	`ALTER TABLE offline_items ADD COLUMN full_listing_at INTEGER;
+ALTER TABLE sync_runs ADD COLUMN start_ms INTEGER;
+ALTER TABLE sync_runs ADD COLUMN renames_ms INTEGER;
+ALTER TABLE sync_runs ADD COLUMN listing_ms INTEGER;
+ALTER TABLE sync_runs ADD COLUMN transfer_ms INTEGER;
+ALTER TABLE sync_runs ADD COLUMN finish_ms INTEGER;`,
 }
 
 // appendExcludesSQL appends each pattern missing from the Excludes of every Offline Item and

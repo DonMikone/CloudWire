@@ -423,6 +423,8 @@ public struct SyncProgress: Decodable, Sendable, Hashable {
     public var transfers: Int
     /// Estimated seconds remaining, if known.
     public var eta: Double?
+    /// Run phase reported by the Core ("starting", "renames", "listing", "transferring", "finishing"; "" if unknown).
+    public var phase: String
 
     /// Completed fraction in 0...1, or nil when the total is unknown.
     public var fraction: Double? {
@@ -436,6 +438,7 @@ public struct SyncProgress: Decodable, Sendable, Hashable {
         totalBytes = c.int64("totalBytes")
         transfers = c.int("transfers")
         eta = c.optionalDouble("eta")
+        phase = c.string("phase")
     }
 }
 

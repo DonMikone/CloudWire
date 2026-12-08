@@ -128,7 +128,7 @@ func (e *Engine) onLocalEvent(id string, w *watcher, ev fsevents.Event) {
 	if ev.Flags&fsevents.RootChanged != 0 {
 		e.followRoot(id)
 		e.mu.Lock()
-		rt.due = minTime(rt.due, e.Now())
+		rt.dueChange(e.Now())
 		e.mu.Unlock()
 		e.poke()
 		return
@@ -138,7 +138,7 @@ func (e *Engine) onLocalEvent(id string, w *watcher, ev fsevents.Event) {
 		now := e.Now()
 		e.mu.Lock()
 		rt.quietUntil = now.Add(time.Duration(e.settings().QuietPeriodSeconds) * time.Second)
-		rt.due = minTime(rt.due, rt.quietUntil)
+		rt.dueChange(rt.quietUntil)
 		e.mu.Unlock()
 		e.poke()
 		return
@@ -181,7 +181,7 @@ func (e *Engine) localChange(id, rel string, now time.Time) {
 	quiet := time.Duration(e.settings().QuietPeriodSeconds) * time.Second
 	rt.pendingPaths[filepath.Join(it.StoragePath, rel)] = true
 	rt.quietUntil = now.Add(quiet)
-	rt.due = minTime(rt.due, rt.quietUntil)
+	rt.dueChange(rt.quietUntil)
 	e.poke()
 }
 
@@ -287,7 +287,7 @@ func (e *Engine) onRemoteChange(id, p string) {
 	if !Includes(it, strings.Trim(p, "/")) {
 		return
 	}
-	rt.due = minTime(rt.due, now)
+	rt.dueChange(now)
 	e.poke()
 }
 
