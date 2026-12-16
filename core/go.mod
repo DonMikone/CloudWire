@@ -6,6 +6,8 @@ toolchain go1.26.5
 
 replace github.com/rclone/rclone => ./third_party/rclone
 
+replace github.com/willscott/go-nfs => ./third_party/go-nfs
+
 require (
 	github.com/fsnotify/fsevents v0.2.0
 	github.com/mattn/go-sqlite3 v1.14.52

@@ -154,6 +154,19 @@ func TestCache(t *testing.T) {
 			t.Run("CRUD", func(t *testing.T) {
 				testCacheCRUD(t, h, c, "file")
 			})
+			// CloudWire patch (see docs/adr/0016): the disk cache points a
+			// renamed handle at the new path; the others invalidate it.
+			t.Run("Rename", func(t *testing.T) {
+				fh := c.ToHandle(h.billyFS, []string{"dir", "a"})
+				require.NoError(t, c.(handleRenamer).RenameHandle(h.billyFS, fh, []string{"dir2", "b"}))
+				_, gotPath, err := c.FromHandle(fh)
+				if cacheType == cacheDisk {
+					require.NoError(t, err)
+					assert.Equal(t, []string{"dir2", "b"}, gotPath)
+				} else {
+					assert.Error(t, err)
+				}
+			})
 			// NB the default caching handler is not thread safe!
 			if cacheType != cacheMemory {
 				t.Run("ThrashDifferent", func(t *testing.T) {

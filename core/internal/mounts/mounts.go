@@ -962,11 +962,6 @@ func (s *Service) failed(r *run, backoff *time.Duration) bool {
 	}
 }
 
-// benign are rclone NFS server messages logged as errors during normal Finder use.
-var benign = []string{
-	"failing create to indicate lack of support for 'exclusive' mode",
-}
-
 // logDamper lets each distinct key pass at most once per window, so a
 // recurring rclone error (e.g. Finder polling a stale NFS handle every 5 s)
 // does not flood the Activity Log.
@@ -1001,11 +996,6 @@ func (d *logDamper) allow(key string, now time.Time) bool {
 
 func (s *Service) onLog(m store.Mount, l sv.LogLine) {
 	level := l.Level
-	for _, b := range benign {
-		if strings.Contains(l.Msg, b) {
-			level = "debug"
-		}
-	}
 	if (level == "error" || level == "critical") && !s.damper.allow(m.ID+"\x00"+l.Msg, time.Now()) {
 		level = "debug"
 	}

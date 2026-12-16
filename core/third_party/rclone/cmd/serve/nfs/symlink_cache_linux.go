@@ -82,6 +82,9 @@ func (dh *diskHandler) makeSymlinkCache() error {
 	dh.read = dh.symlinkCacheRead
 	dh.write = dh.symlinkCacheWrite
 	dh.remove = dh.symlinkCacheRemove
+	// CloudWire patch (see docs/adr/0016): symlink handles name the cache
+	// file itself and can't be pointed elsewhere.
+	dh.rename = nil
 	dh.suffix = dh.symlinkCacheSuffix
 
 	return nil

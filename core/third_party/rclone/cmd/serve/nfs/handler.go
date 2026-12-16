@@ -130,6 +130,16 @@ func (h *Handler) InvalidateHandle(f billy.Filesystem, b []byte) (err error) {
 	return h.Cache.InvalidateHandle(f, b)
 }
 
+// RenameHandle points the handle at newPath - used on rename.
+// CloudWire patch (see docs/adr/0016): implements nfs.HandleRenamer.
+func (h *Handler) RenameHandle(f billy.Filesystem, b []byte, newPath []string) (err error) {
+	defer log.Trace("nfs", "handle=%X, newPath=%q", b, newPath)("err=%v", &err)
+	if r, ok := h.Cache.(handleRenamer); ok {
+		return r.RenameHandle(f, b, newPath)
+	}
+	return h.Cache.InvalidateHandle(f, b)
+}
+
 // Limit overrides the --nfs-cache-handle-limit value if out-of-range
 func (o *Options) Limit() int {
 	if o.HandleLimit < 0 {

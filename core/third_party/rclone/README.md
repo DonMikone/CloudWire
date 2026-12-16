@@ -94,6 +94,16 @@ sync.
    default (upstream behaviour). Rationale:
    `docs/adr/0014-local-wins-without-proven-cloud-change.md`.
 
+7. **`cmd/serve/nfs/cache.go`, `cmd/serve/nfs/handler.go`,
+   `cmd/serve/nfs/symlink_cache_linux.go` — the disk handle cache
+   follows renames.** After a RENAME the old handle points at the new
+   path instead of being invalidated, so the NFS client does not hold a
+   stale handle for the item it just moved. Only the renamed object
+   itself follows; the symlink and memory caches keep invalidating.
+   Rationale: `docs/adr/0016-go-nfs-fork.md`.
+   Upstream issue: https://github.com/rclone/rclone/issues/XXXX
+   (filed by CloudWire; number recorded when the fork is published).
+
 All patches carry a `// CloudWire patch (see docs/adr/00NN)` comment
 marker so an upstream upgrade can find and reapply them (`grep -rn
 "CloudWire patch"`).
@@ -102,4 +112,6 @@ marker so an upstream upgrade can find and reapply them (`grep -rn
 
 Replace the tree with the new upstream release, reapply the patches
 (marked with `// CloudWire patch`), update this README, and keep the
-`replace` directive in `core/go.mod` pointing here.
+`replace` directive in `core/go.mod` pointing here and the
+`replace github.com/willscott/go-nfs => ../go-nfs` line in this tree's
+`go.mod`.

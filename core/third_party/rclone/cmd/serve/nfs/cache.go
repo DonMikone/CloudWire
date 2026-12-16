@@ -82,6 +82,13 @@ func (h *Handler) getCache() (c Cache, err error) {
 	return &pathRewriter{inner: inner, rootFS: h.billyFS}, nil
 }
 
+// handleRenamer is implemented by caches whose handles can follow a
+// rename. CloudWire patch (see docs/adr/0016): not part of Cache, as
+// nfshelper.CachingHandler does not implement it.
+type handleRenamer interface {
+	RenameHandle(f billy.Filesystem, fh []byte, newPath []string) error
+}
+
 // pathRewriter wraps a Cache so that all handles refer to absolute VFS
 // paths via the root FS, regardless of which subpath mount the request
 // came in through. This guarantees the same file always gets the same
@@ -129,6 +136,16 @@ func (c *pathRewriter) InvalidateHandle(f billy.Filesystem, handle []byte) error
 	return c.inner.InvalidateHandle(f, handle)
 }
 
+// RenameHandle points the handle at newPath, or invalidates it when the
+// inner cache can't follow renames. CloudWire patch (see docs/adr/0016).
+func (c *pathRewriter) RenameHandle(f billy.Filesystem, fh []byte, newPath []string) error {
+	f, newPath = c.translate(f, newPath)
+	if r, ok := c.inner.(handleRenamer); ok {
+		return r.RenameHandle(f, fh, newPath)
+	}
+	return c.inner.InvalidateHandle(f, fh)
+}
+
 // HandleLimit exports how many file handles can be safely stored by this cache.
 func (c *pathRewriter) HandleLimit() int {
 	return c.inner.HandleLimit()
@@ -145,6 +162,8 @@ type diskHandler struct {
 	suffix     func(fh []byte) []byte // returns nil for no suffix or the suffix
 	handleType int32                  //nolint:unused // used by the symlink cache
 	metadata   string                 // extension for metadata
+	// CloudWire patch (see docs/adr/0016): nil if handles can't follow renames
+	rename func(fh []byte, cachePath string, fullPath string) error
 }
 
 // Create a new disk handler
@@ -169,6 +188,7 @@ func newDiskHandler(h *Handler) (dh *diskHandler, err error) {
 		write:    dh.diskCacheWrite,
 		read:     dh.diskCacheRead,
 		remove:   dh.diskCacheRemove,
+		rename:   dh.diskCacheRename,
 		suffix:   dh.diskCacheSuffix,
 		metadata: h.vfs.Opt.MetadataExtension,
 	}
@@ -307,6 +327,33 @@ func (dh *diskHandler) InvalidateHandle(f billy.Filesystem, fh []byte) error {
 // Remove the (fh, cachePath) file
 func (dh *diskHandler) diskCacheRemove(fh []byte, cachePath string) error {
 	return os.Remove(cachePath)
+}
+
+// RenameHandle points the handle at newPath - used on rename.
+// CloudWire patch (see docs/adr/0016): NFS clients keep using a renamed
+// object's handle, so it must not go stale.
+//
+// ponytail: only the renamed object's own handle follows the rename; handles of objects below a renamed directory still name their old paths and answer NOENT until the client looks them up again. Upgrade path: store parent handle + name per handle file instead of the full path.
+func (dh *diskHandler) RenameHandle(f billy.Filesystem, fh []byte, newPath []string) error {
+	if dh.rename == nil {
+		return dh.InvalidateHandle(f, fh)
+	}
+	dh.mu.Lock()
+	defer dh.mu.Unlock()
+	isMetadata, fh, err := dh.isMetadataHandle(fh)
+	if err != nil {
+		return err
+	}
+	if isMetadata {
+		// A metadata handle is synthetic
+		return nil
+	}
+	return dh.rename(fh, dh.handleToPath(fh), path.Join(newPath...))
+}
+
+// Point the (fh, cachePath) file at fullPath
+func (dh *diskHandler) diskCacheRename(fh []byte, cachePath string, fullPath string) error {
+	return os.WriteFile(cachePath, []byte(fullPath), 0600)
 }
 
 // Return a suffix for the file handle or nil
