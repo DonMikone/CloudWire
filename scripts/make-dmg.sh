@@ -28,7 +28,16 @@ ln -s /Applications "$STAGE/Applications"
 
 echo "==> creating $DMG"
 rm -f "$DMG" "$DMG.sha256"
-hdiutil create -volname CloudWire -srcfolder "$STAGE" -ov -format ULFO "$DMG"
+# hdiutil fails now and then with "Resource busy" on the CI runners.
+for attempt in 1 2 3 4 5; do
+  hdiutil create -volname CloudWire -srcfolder "$STAGE" -ov -format ULFO "$DMG" && break
+  if [ "$attempt" = 5 ]; then
+    echo "hdiutil create failed $attempt times" >&2
+    exit 1
+  fi
+  echo "==> hdiutil create failed, retrying ($attempt/5)" >&2
+  sleep 5
+done
 
 # The checksum file names the DMG without a path so `shasum -c` works next to the download.
 (cd "$BUILD" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
