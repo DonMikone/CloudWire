@@ -1,0 +1,9 @@
+# Mounts look names up exactly when the cloud distinguishes case
+
+Finder refused to rename `REklaprüfung` to `Reklaprüfung` in a Mount ("name already in use"). The NFS server's PATHCONF says the volume is case-sensitive, but rclone's VFS looked names up case-insensitively (its default on macOS), so Finder found the target name, took it for a second folder and never sent the RENAME. The worker now asks `operations/fsinfo` before mounting and sets `vfs_case_insensitive=false` when the cloud itself distinguishes case (Nextcloud/WebDAV, S3, …). An option set on the Mount wins; a Vault follows its underlying cloud, because `crypt` masks the feature with the wrapped remote's.
+
+Exact lookups need two patches in the rclone fork (ADR 0012), because the VFS cache usually sits on a case-insensitive APFS volume: a case-only rename is carried through to the cached files and directories on disk, as the old name would otherwise come back as a separate item after a restart; and creating, or renaming to, a name that differs from a sibling only in case is refused with EPERM, as both would share one cache file and mix their contents. `Dir.Rename` also removes the source under its listed name, since Finder sends NFD names for entries listed in NFC.
+
+Consequences: a path typed in the wrong case is no longer found in such Mounts; clouds that ignore case (OneDrive, Dropbox, Box, …) keep the old lookup and with it the rename limitation; pairs such as `Foo` and `foo` that already exist in the cloud are both visible but still share a cache path; `TestRenameCaseOnly` (rclone `cmd/serve/nfs`), the `TestCloudWire…` tests (rclone `vfs`, `vfs/vfscache`) and `TestExactCase` (worker) pin the behavior and run in `make test`.
+
+Considered: reporting the volume as case-insensitive in PATHCONF. Rejected: LOOKUP would hand out two handles for the same file, one per spelling, and the NFS client could treat the source of a case-only rename as the target it overwrites.

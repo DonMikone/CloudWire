@@ -180,3 +180,35 @@ func TestServeMountAnswersPingWhileVFSBlocks(t *testing.T) {
 	}
 	_ = w.Close()
 }
+
+func TestExactCase(t *testing.T) {
+	const key = "vfs_case_insensitive"
+
+	params := map[string]any{"fs": ":memory:"}
+	if err := exactCase(params); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := params[key]; !ok || v != false {
+		t.Fatalf("case-sensitive cloud: %s = %v", key, v)
+	}
+
+	params = map[string]any{"fs": t.TempDir()} // local ignores case on macOS
+	if err := exactCase(params); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := params[key]; ok {
+		t.Fatalf("case-insensitive cloud: %s = %v", key, v)
+	}
+
+	params = map[string]any{"fs": ":memory:", key: "true"}
+	if err := exactCase(params); err != nil {
+		t.Fatal(err)
+	}
+	if params[key] != "true" {
+		t.Fatalf("the Mount's option was changed to %v", params[key])
+	}
+
+	if err := exactCase(map[string]any{"fs": "gibtsnicht:"}); err == nil {
+		t.Fatal("unknown remote: no error")
+	}
+}

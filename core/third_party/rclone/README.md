@@ -104,6 +104,18 @@ sync.
    Upstream issue: https://github.com/rclone/rclone/issues/XXXX
    (filed by CloudWire; number recorded when the fork is published).
 
+8. **`vfs/dir.go`, `vfs/vfscache/cache.go` — exact-case lookups on a
+   case-insensitive cache disk.** With `CaseInsensitive` off, creating
+   or renaming to a name that differs from a sibling only in case fails
+   with EPERM, because both would share one cache file. A case-only
+   rename also changes the case of the cached files and directories on
+   disk; before, a restart resurrected the old name. `Dir.Rename` drops
+   the listed name of the source, so a rename requested in NFD no longer
+   leaves the NFC entry behind. Rationale:
+   `docs/adr/0017-exact-case-in-mounts.md`.
+   Upstream issue: https://github.com/rclone/rclone/issues/XXXX
+   (filed by CloudWire; number recorded when the fork is published).
+
 All patches carry a `// CloudWire patch (see docs/adr/00NN)` comment
 marker so an upstream upgrade can find and reapply them (`grep -rn
 "CloudWire patch"`).

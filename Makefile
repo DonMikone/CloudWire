@@ -38,6 +38,7 @@ test: xcodeproj
 	cd core && CGO_CFLAGS="$(GO_CGO_CFLAGS)" CGO_LDFLAGS="$(GO_CGO_LDFLAGS)" go test -race -tags "$(GO_TAGS)" ./...
 	cd core/third_party/go-nfs && go test ./...
 	cd core/third_party/rclone && go test ./cmd/serve/nfs/
+	cd core/third_party/rclone && go test -run CloudWire ./vfs/ ./vfs/vfscache/
 	xcodebuild test -project app/CloudWire.xcodeproj -scheme CloudWireKitTests -destination 'platform=macOS' \
 		-derivedDataPath build/DerivedData
 

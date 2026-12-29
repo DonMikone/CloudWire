@@ -130,10 +130,14 @@ func runMount(job sv.Job, cmds <-chan sv.Command, out *emitter) int {
 		out.emit(sv.Msg{Type: "result", Status: sv.StatusError, Error: "missing mount job"})
 		return 1
 	}
+	params := job.Mount.Params
+	if err := exactCase(params); err != nil {
+		out.emit(sv.Msg{Type: "result", Status: sv.StatusError, Error: err.Error()})
+		return 1
+	}
 	if job.Mount.Serve {
 		return runNFSMount(job.Mount, cmds, out)
 	}
-	params := job.Mount.Params
 	mountPoint, _ := params["mountPoint"].(string)
 	if _, err := rcl.Call("mount/mount", params); err != nil {
 		out.emit(sv.Msg{Type: "result", Status: sv.StatusError, Error: err.Error()})
@@ -144,6 +148,22 @@ func runMount(job sv.Job, cmds <-chan sv.Command, out *emitter) int {
 		_, err := rcl.Call("mount/unmount", map[string]any{"mountPoint": mountPoint})
 		return err
 	}, func() bool { return mountListed(mountPoint) })
+}
+
+// exactCase makes the VFS look names up exactly when the cloud itself
+// distinguishes case, unless the Mount sets the option (docs/adr/0017).
+func exactCase(params map[string]any) error {
+	if _, set := params["vfs_case_insensitive"]; set {
+		return nil
+	}
+	var info struct{ Features map[string]bool }
+	if err := rcl.CallInto("operations/fsinfo", map[string]any{"fs": params["fs"]}, &info); err != nil {
+		return err
+	}
+	if !info.Features["CaseInsensitive"] {
+		params["vfs_case_insensitive"] = false
+	}
+	return nil
 }
 
 // runNFSMount serves NFS on the fixed port and attaches the mount point

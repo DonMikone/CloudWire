@@ -754,3 +754,34 @@ func TestCacheQueueSetExpiry(t *testing.T) {
 	err := c.QueueSetExpiry(123123, time.Now(), 0)
 	assert.Equal(t, writeback.ErrorIDNotFound, err)
 }
+
+// CloudWire patch (see docs/adr/0017): a case-only rename must reach the
+// names on disk, or reload() brings the old one back as a separate item.
+func TestCloudWireRenameCase(t *testing.T) {
+	_, c := newTestCache(t)
+
+	names := func(dir string) (out []string) {
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		for _, e := range entries {
+			out = append(out, e.Name())
+		}
+		return out
+	}
+
+	potato := c.Item("Dir/Potato")
+	itemWrite(t, potato, "hello")
+	require.NoError(t, potato.Close(nil))
+
+	require.NoError(t, c.DirRename("Dir", "dir"))
+	assert.Equal(t, []string{"dir"}, names(c.root))
+	assert.Equal(t, []string{"dir"}, names(c.metaRoot))
+
+	require.NoError(t, c.Rename("dir/Potato", "dir/potato", nil))
+	assert.Equal(t, []string{"potato"}, names(filepath.Join(c.root, "dir")))
+	assert.Equal(t, []string{"potato"}, names(filepath.Join(c.metaRoot, "dir")))
+	assert.True(t, c.Exists("dir/potato"))
+	contents, err := os.ReadFile(filepath.Join(c.root, "dir", "potato"))
+	require.NoError(t, err)
+	assert.Equal(t, "hello", string(contents))
+}

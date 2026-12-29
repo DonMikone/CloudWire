@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -15,8 +17,10 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/unicode/norm"
 )
 
 func dirCreate(t *testing.T) (r *fstest.Run, vfs *VFS, dir *Dir, item fstest.Item) {
@@ -762,4 +766,104 @@ func TestDirMetadataExtension(t *testing.T) {
 	if features.ReadDirMetadata {
 		assert.Equal(t, modTime.Format(time.RFC3339Nano), metadata["mtime"])
 	}
+}
+
+// newExactCaseVFS returns a VFS with exact name lookup and a full cache on a
+// case-sensitive remote holding files, each with its name as contents.
+func newExactCaseVFS(t *testing.T, bucket string, files ...string) *VFS {
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, ":memory:"+bucket)
+	require.NoError(t, err)
+	for _, name := range files {
+		_, err = operations.Rcat(ctx, f, name, io.NopCloser(strings.NewReader(name)), t1, nil)
+		require.NoError(t, err)
+	}
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.CaseInsensitive = false
+	// reopening within the grace period is not what these tests are about
+	opt.HandleCaching = 0
+	vfs := New(ctx, f, &opt)
+	t.Cleanup(func() {
+		cleanupVFS(t, vfs)
+	})
+	return vfs
+}
+
+func rootNames(t *testing.T, vfs *VFS) (names []string) {
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	nodes, err := root.ReadDirAll()
+	require.NoError(t, err)
+	for _, node := range nodes {
+		names = append(names, node.Name())
+	}
+	return names
+}
+
+// CloudWire patch (see docs/adr/0017)
+func TestCloudWireRenameCaseOnly(t *testing.T) {
+	vfs := newExactCaseVFS(t, "cw-case-only", "REkla/file.txt", "NOte.txt")
+
+	// fill the cache so that the rename has to move files there too
+	for _, name := range []string{"REkla/file.txt", "NOte.txt"} {
+		_, err := vfs.ReadFile(name)
+		require.NoError(t, err)
+	}
+
+	_, err := vfs.Stat("Rekla")
+	assert.Equal(t, ENOENT, err)
+	require.NoError(t, vfs.Rename("REkla", "Rekla"))
+	contents, err := vfs.ReadFile("Rekla/file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "REkla/file.txt", string(contents))
+	_, err = vfs.Stat("REkla")
+	assert.Equal(t, ENOENT, err)
+
+	require.NoError(t, vfs.Rename("NOte.txt", "Note.txt"))
+	contents, err = vfs.ReadFile("Note.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "NOte.txt", string(contents))
+	_, err = vfs.Stat("NOte.txt")
+	assert.Equal(t, ENOENT, err)
+}
+
+// CloudWire patch (see docs/adr/0017)
+func TestCloudWireCaseConflict(t *testing.T) {
+	vfs := newExactCaseVFS(t, "cw-case-conflict", "Foo", "bar", "Pair", "pair", "baz")
+	if !vfs.cache.CaseInsensitive() {
+		t.Skip("cache is on a case-sensitive disk")
+	}
+	root, err := vfs.Root()
+	require.NoError(t, err)
+
+	_, err = root.Create("foo", os.O_CREATE|os.O_WRONLY)
+	assert.Equal(t, EPERM, err)
+	_, err = root.Mkdir("foo")
+	assert.Equal(t, EPERM, err)
+	assert.Equal(t, EPERM, vfs.Rename("bar", "foo"))
+	contents, err := vfs.ReadFile("Foo")
+	require.NoError(t, err)
+	assert.Equal(t, "Foo", string(contents))
+	assert.Equal(t, []string{"Foo", "Pair", "bar", "baz", "pair"}, rootNames(t, vfs))
+
+	// overwriting an exact match still works
+	require.NoError(t, vfs.Rename("bar", "Foo"))
+	contents, err = vfs.ReadFile("Foo")
+	require.NoError(t, err)
+	assert.Equal(t, "bar", string(contents))
+
+	// also if a sibling differing in case is in the cloud already
+	require.NoError(t, vfs.Rename("baz", "pair"))
+	assert.Equal(t, []string{"Foo", "Pair", "pair"}, rootNames(t, vfs))
+}
+
+// CloudWire patch (see docs/adr/0017): Finder renames by the NFD name.
+func TestCloudWireRenameNormalized(t *testing.T) {
+	name := norm.NFC.String("Ä.txt")
+	vfs := newExactCaseVFS(t, "cw-normalized", name)
+	require.Equal(t, []string{name}, rootNames(t, vfs))
+
+	require.NoError(t, vfs.Rename(norm.NFD.String(name), "B.txt"))
+	assert.Equal(t, []string{"B.txt"}, rootNames(t, vfs))
 }

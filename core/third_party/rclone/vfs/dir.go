@@ -908,6 +908,55 @@ func (d *Dir) stat(leaf string) (Node, error) {
 	return item, nil
 }
 
+// CloudWire patch (see docs/adr/0017): caseConflict returns the name of an
+// entry that differs from leaf only in case, or "" if leaf may be created.
+//
+// Names are looked up exactly without Opt.CaseInsensitive, but on a
+// case-insensitive disk both would share one file in the VFS cache. An entry
+// called leaf already is no conflict. moving is the node being renamed, if any.
+func (d *Dir) caseConflict(leaf string, moving Node) (string, error) {
+	if d.vfs.Opt.CaseInsensitive || d.vfs.cache == nil || !d.vfs.cache.CaseInsensitive() {
+		return "", nil
+	}
+	normUnicode := !fs.GetConfig(d.vfs.ctx).NoUnicodeNormalization
+	exact := operations.ToNormal(leaf, normUnicode, false)
+	folded := operations.ToNormal(leaf, normUnicode, true)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d._readDir(); err != nil {
+		return "", err
+	}
+	conflict := ""
+	for name, node := range d.items {
+		if node == moving {
+			continue
+		}
+		if operations.ToNormal(name, normUnicode, false) == exact {
+			return "", nil
+		}
+		if operations.ToNormal(name, normUnicode, true) == folded {
+			conflict = name
+		}
+	}
+	return conflict, nil
+}
+
+// CloudWire patch (see docs/adr/0017): checkCaseConflict returns EPERM if
+// leaf can't be created because of caseConflict. Not EEXIST, which the macOS
+// kernel may answer by retrying an open(O_CREAT) without O_EXCL.
+func (d *Dir) checkCaseConflict(leaf string, moving Node) error {
+	conflict, err := d.caseConflict(leaf, moving)
+	if err != nil {
+		fs.Errorf(d, "failed to read directory: %v", err)
+		return err
+	}
+	if conflict != "" {
+		fs.Errorf(d, "can't create %q: %q already exists and differs only in case", leaf, conflict)
+		return EPERM
+	}
+	return nil
+}
+
 // Check to see if a directory is empty
 func (d *Dir) isEmpty() (bool, error) {
 	d.mu.Lock()
@@ -1044,6 +1093,10 @@ func (d *Dir) Create(name string, flags int) (*File, error) {
 	if d.vfs.Opt.ReadOnly {
 		return nil, EROFS
 	}
+	// CloudWire patch (see docs/adr/0017)
+	if err = d.checkCaseConflict(name, nil); err != nil {
+		return nil, err
+	}
 	if err = d.SetModTime(time.Now()); err != nil {
 		fs.Errorf(d, "Dir.Create failed to set modtime on parent dir: %v", err)
 		return nil, err
@@ -1071,6 +1124,10 @@ func (d *Dir) Mkdir(name string) (*Dir, error) {
 	default:
 		// a different error - report
 		fs.Errorf(d, "Dir.Mkdir failed to read directory: %v", err)
+		return nil, err
+	}
+	// CloudWire patch (see docs/adr/0017)
+	if err = d.checkCaseConflict(name, nil); err != nil {
 		return nil, err
 	}
 	// fs.Debugf(path, "Dir.Mkdir")
@@ -1170,12 +1227,19 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	if d.vfs.Opt.ReadOnly {
 		return EROFS
 	}
-	oldPath := path.Join(d.path, oldName)
 	newPath := path.Join(destDir.path, newName)
 	// fs.Debugf(oldPath, "Dir.Rename to %q", newPath)
 	oldNode, err := d.stat(oldName)
 	if err != nil {
-		fs.Errorf(oldPath, "Dir.Rename error: %v", err)
+		fs.Errorf(path.Join(d.path, oldName), "Dir.Rename error: %v", err)
+		return err
+	}
+	// CloudWire patch (see docs/adr/0017): stat also finds the entry under
+	// another normalization or case, but delObject needs its listed name.
+	oldName = oldNode.Name()
+	oldPath := path.Join(d.path, oldName)
+	// CloudWire patch (see docs/adr/0017)
+	if err = destDir.checkCaseConflict(newName, oldNode); err != nil {
 		return err
 	}
 	switch x := oldNode.DirEntry().(type) {

@@ -407,7 +407,10 @@ func rename(osOldPath, osNewPath string) error {
 		if !(dfi.Mode().IsRegular()) {
 			return fmt.Errorf("non-regular destination file: %s (%q)", dfi.Name(), dfi.Mode().String())
 		}
-		if os.SameFile(sfi, dfi) {
+		// CloudWire patch (see docs/adr/0017): on a case-insensitive disk a
+		// case-only rename finds its own source as the destination. The name
+		// on disk must still follow or reload() resurrects the old one.
+		if os.SameFile(sfi, dfi) && osOldPath == osNewPath {
 			return nil
 		}
 	}
@@ -415,6 +418,42 @@ func rename(osOldPath, osNewPath string) error {
 		return fmt.Errorf("failed to rename in cache: %s to %s: %w", osOldPath, osNewPath, err)
 	}
 	return nil
+}
+
+// CloudWire patch (see docs/adr/0017): renameDirCase renames a cache
+// directory if both paths already name the same directory, that is on a
+// case-insensitive disk when only the case (or normalization) changes.
+func renameDirCase(osOldPath, osNewPath string) error {
+	if osOldPath == osNewPath {
+		return nil
+	}
+	sfi, err := os.Stat(osOldPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat source directory: %s: %w", osOldPath, err)
+	}
+	dfi, err := os.Stat(osNewPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat destination directory: %s: %w", osNewPath, err)
+	}
+	if !os.SameFile(sfi, dfi) {
+		return nil
+	}
+	if err = os.Rename(osOldPath, osNewPath); err != nil {
+		return fmt.Errorf("failed to rename directory in cache: %s to %s: %w", osOldPath, osNewPath, err)
+	}
+	return nil
+}
+
+// CloudWire patch (see docs/adr/0017): CaseInsensitive returns whether names
+// that differ only in case share one file in the cache.
+func (c *Cache) CaseInsensitive() bool {
+	return c.fcache.Features().CaseInsensitive
 }
 
 // Rename the item in cache
@@ -463,6 +502,14 @@ func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
 		}
 	}
 	c.mu.Unlock()
+
+	// CloudWire patch (see docs/adr/0017): the items' renames below don't
+	// change the case of the directory itself.
+	for _, toOSPath := range []func(string) string{c.toOSPath, c.toOSPathMeta} {
+		if renameErr := renameDirCase(toOSPath(oldDirName), toOSPath(newDirName)); renameErr != nil {
+			err = renameErr
+		}
+	}
 
 	// Rename the items
 	for _, itemName := range renames {

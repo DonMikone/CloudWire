@@ -32,7 +32,7 @@ func TestRCMethodsRegistered(t *testing.T) {
 	}
 	for _, want := range []string{"sync/bisync", "mount/mount", "mount/unmount", "operations/publiclink", "config/create",
 		"options/info", "core/bwlimit", "vfs/stats", "vfs/forget", "job/stop", "job/status", "operations/copyfile",
-		"operations/size", "operations/check", "sync/copy", "operations/purge", "serve/start", "serve/stop"} {
+		"operations/size", "operations/check", "sync/copy", "operations/purge", "serve/start", "serve/stop", "operations/fsinfo"} {
 		if !slices.Contains(have, want) {
 			t.Errorf("rc method %s not registered", want)
 		}
