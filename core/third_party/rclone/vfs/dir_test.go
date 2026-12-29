@@ -781,8 +781,6 @@ func newExactCaseVFS(t *testing.T, bucket string, files ...string) *VFS {
 	opt := vfscommon.Opt
 	opt.CacheMode = vfscommon.CacheModeFull
 	opt.CaseInsensitive = false
-	// reopening within the grace period is not what these tests are about
-	opt.HandleCaching = 0
 	vfs := New(ctx, f, &opt)
 	t.Cleanup(func() {
 		cleanupVFS(t, vfs)

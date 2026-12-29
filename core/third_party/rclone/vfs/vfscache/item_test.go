@@ -823,3 +823,98 @@ func TestItemHandleCachingReopenDuringGraceClose(t *testing.T) {
 	}
 	item.mu.Unlock()
 }
+
+// CloudWire patch (see docs/adr/0012): the handle kept open for the grace
+// period must not survive a change of the remote object.
+func TestCloudWireReopenChangedDuringGrace(t *testing.T) {
+	// setup reads a file, closes it and replaces it on the remote while the
+	// item is in its grace period.
+	setup := func(t *testing.T, length int) (r *fstest.Run, contents string, obj fs.Object, item *Item) {
+		r, c := newItemTestCacheHandleCaching(t, time.Hour)
+		_, obj, item = newFile(t, r, c, "existing")
+		require.NoError(t, item.Open(obj))
+		_, err := item.ReadAt(make([]byte, 100), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		contents = random.String(length)
+		r.WriteObject(context.Background(), "existing", contents, time.Now().Add(time.Hour))
+		obj, err = r.Fremote.NewObject(context.Background(), "existing")
+		require.NoError(t, err)
+		return r, contents, obj, item
+	}
+	// finish closes the item for good, as its grace period would outlive the test
+	finish := func(item *Item) {
+		item.mu.Lock()
+		timer := item.graceTimer
+		item.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+			item.closeAfterGrace()
+		}
+	}
+
+	for _, length := range []int{0, 50, 100, 150} {
+		t.Run(fmt.Sprintf("Read%d", length), func(t *testing.T) {
+			_, contents, obj, item := setup(t, length)
+			defer finish(item)
+			require.NoError(t, item.Open(obj))
+			size, err := item.GetSize()
+			require.NoError(t, err)
+			assert.Equal(t, int64(length), size)
+			buf := make([]byte, length)
+			_, err = item.ReadAt(buf, 0)
+			require.NoError(t, err)
+			assert.Equal(t, contents, string(buf))
+			require.NoError(t, item.Close(nil))
+		})
+	}
+
+	t.Run("Write", func(t *testing.T) {
+		r, contents, obj, item := setup(t, 150)
+		defer finish(item)
+		require.NoError(t, item.Open(obj))
+		_, err := item.WriteAt([]byte("HELLO"), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		checkObject(t, r, "existing", "HELLO"+contents[5:])
+	})
+
+	t.Run("Concurrent", func(t *testing.T) {
+		_, contents, obj, item := setup(t, 150)
+		defer finish(item)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				if !assert.NoError(t, item.Open(obj)) {
+					return
+				}
+				buf := make([]byte, 150)
+				_, err := item.ReadAt(buf, 0)
+				assert.NoError(t, err)
+				assert.Equal(t, contents, string(buf))
+				assert.NoError(t, item.Close(nil))
+			})
+		}
+		wg.Wait()
+	})
+
+	// the cache file is gone but the remote object unchanged
+	t.Run("CacheFileRemoved", func(t *testing.T) {
+		r, c := newItemTestCacheHandleCaching(t, time.Hour)
+		contents, obj, item := newFile(t, r, c, "existing")
+		defer finish(item)
+		buf := make([]byte, 100)
+		require.NoError(t, item.Open(obj))
+		_, err := item.ReadAt(buf, 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		require.NoError(t, os.Remove(c.toOSPath("existing")))
+
+		require.NoError(t, item.Open(obj))
+		clear(buf)
+		_, err = item.ReadAt(buf, 0)
+		require.NoError(t, err)
+		assert.Equal(t, contents, string(buf))
+		require.NoError(t, item.Close(nil))
+	})
+}

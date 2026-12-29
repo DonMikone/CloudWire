@@ -116,6 +116,17 @@ sync.
    Upstream issue: https://github.com/rclone/rclone/issues/XXXX
    (filed by CloudWire; number recorded when the fork is published).
 
+9. **`vfs/vfscache/item.go` — reopening a file replaced during the
+   handle grace period.** A closed file keeps its handle for
+   `--vfs-handle-caching` (5 s). If the remote object changed meanwhile
+   (another client, or a rename over it), `open` sized the removed cache
+   file through the old handle and left the new one empty: reads
+   returned zeros, and a partial write uploaded a truncated file. The
+   patch closes the old handle and downloaders before the cache file is
+   replaced.
+   Upstream issue: https://github.com/rclone/rclone/issues/XXXX
+   (filed by CloudWire; number recorded when the fork is published).
+
 All patches carry a `// CloudWire patch (see docs/adr/00NN)` comment
 marker so an upstream upgrade can find and reapply them (`grep -rn
 "CloudWire patch"`).

@@ -534,6 +534,16 @@ func (item *Item) open(o fs.Object) (err error) {
 		item.mu.Lock()
 	}
 
+	// CloudWire patch (see docs/adr/0012): the handle and downloaders kept
+	// for the grace period belong to the old contents. Close them before
+	// _checkObject replaces the cache file, or it sizes the removed file and
+	// the new one stays empty: reads return zeros, writes truncate the remote.
+	if item.graceTimer != nil && (item._isStale(o) || !item._exists()) {
+		item.graceTimer.Stop()
+		item.graceTimer = nil
+		item._closeGrace()
+	}
+
 	item.info.ATime = time.Now()
 
 	osPath, err := item.c.createItemDir(item.name) // No locking in Cache
@@ -555,30 +565,7 @@ func (item *Item) open(o fs.Object) (err error) {
 	if item.graceTimer != nil {
 		item.graceTimer.Stop()
 		item.graceTimer = nil
-		// If the cache file still exists, reuse fd and downloaders.
-		// _checkObject (called above) may have removed the cache
-		// file if the remote fingerprint changed (e.g. modtime
-		// changed during a rename/move). In that case we must
-		// close the stale fd and fall through to _createFile.
-		if item._exists() {
-			return nil
-		}
-		fs.Debugf(item.name, "vfs cache: cache file vanished during grace period, recreating")
-		// The backing file is gone, so any ranges are invalid.
-		item.info.Rs = nil
-		// It also can't be dirty if the data no longer exists.
-		item.info.Dirty = false
-		if item.fd != nil {
-			_ = item.fd.Close()
-			item.fd = nil
-		}
-		if item.downloaders != nil {
-			dls := item.downloaders
-			item.downloaders = nil
-			item.mu.Unlock()
-			_ = dls.Close(nil)
-			item.mu.Lock()
-		}
+		return nil
 	}
 
 	err = item._createFile(osPath)
@@ -732,14 +719,21 @@ func (item *Item) closeAfterGrace() {
 		return
 	}
 	item.graceTimer = nil
+	item._closeGrace()
+}
 
+// _closeGrace closes an item kept open for its grace period.
+//
+// Call with item.mu held and the grace timer cleared. Temporarily unlocks
+// item.mu.
+func (item *Item) _closeGrace() {
 	// _actualClose drops item.mu while it tears down the downloaders,
 	// during which the fd is still open. Publish that a close is in
 	// progress so a concurrent open waits rather than tripping over the
 	// half-closed handle.
 	item.closing = make(chan struct{})
 	// Release the waiters however this ends: if a panic in the backend is
-	// recovered above, leaving item.closing open would block every later
+	// recovered by the caller, leaving item.closing open would block every later
 	// open of this file forever.
 	defer func() {
 		close(item.closing)
@@ -879,6 +873,16 @@ func (item *Item) reload(ctx context.Context) error {
 		return fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
 	}
 	return nil
+}
+
+// _isStale returns whether _checkObject(o) would remove the cached file
+//
+// call with lock held
+func (item *Item) _isStale(o fs.Object) bool {
+	if item.info.Dirty || item.info.Fingerprint == "" {
+		return false
+	}
+	return o == nil || fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint) != item.info.Fingerprint
 }
 
 // check the fingerprint of an object and update the item or delete
